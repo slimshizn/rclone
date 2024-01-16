@@ -50,6 +50,7 @@ import (
 	"golang.org/x/oauth2/google"
 	drive_v2 "google.golang.org/api/drive/v2"
 	drive "google.golang.org/api/drive/v3"
+	"google.golang.org/api/driveactivity/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
@@ -196,6 +197,8 @@ func driveScopes(scopesString string) (scopes []string) {
 		scope = strings.TrimSpace(scope)
 		scopes = append(scopes, scopePrefix+scope)
 	}
+	// The minimal read-only scope for activities should be sufficient
+	scopes = append(scopes, scopePrefix+"drive.activity.readonly")
 	return scopes
 }
 
@@ -853,21 +856,22 @@ type Options struct {
 
 // Fs represents a remote drive server
 type Fs struct {
-	name             string             // name of this remote
-	root             string             // the path we are working on
-	opt              Options            // parsed options
-	ci               *fs.ConfigInfo     // global config
-	features         *fs.Features       // optional features
-	svc              *drive.Service     // the connection to the drive server
-	v2Svc            *drive_v2.Service  // used to create download links for the v2 api
-	client           *http.Client       // authorized client
-	rootFolderID     string             // the id of the root folder
-	dirCache         *dircache.DirCache // Map of directory path to directory id
-	lastQuery        string             // Last query string to check in unit tests
-	pacer            *fs.Pacer          // To pace the API calls
-	exportExtensions []string           // preferred extensions to download docs
-	importMimeTypes  []string           // MIME types to convert to docs
-	isTeamDrive      bool               // true if this is a team drive
+	name             string                 // name of this remote
+	root             string                 // the path we are working on
+	opt              Options                // parsed options
+	ci               *fs.ConfigInfo         // global config
+	features         *fs.Features           // optional features
+	svc              *drive.Service         // the connection to the drive server
+	v2Svc            *drive_v2.Service      // used to create download links for the v2 api
+	activitySvc      *driveactivity.Service // used for fetching the drive activities
+	client           *http.Client           // authorized client
+	rootFolderID     string                 // the id of the root folder
+	dirCache         *dircache.DirCache     // Map of directory path to directory id
+	lastQuery        string                 // Last query string to check in unit tests
+	pacer            *fs.Pacer              // To pace the API calls
+	exportExtensions []string               // preferred extensions to download docs
+	importMimeTypes  []string               // MIME types to convert to docs
+	isTeamDrive      bool                   // true if this is a team drive
 	m                configmap.Mapper
 	grouping         int32                        // number of IDs to search at once in ListR - read with atomic
 	listRmu          *sync.Mutex                  // protects listRempties
@@ -875,6 +879,10 @@ type Fs struct {
 	dirResourceKeys  *sync.Map                    // map directory ID to resource key
 	permissionsMu    *sync.Mutex                  // protect the below
 	permissions      map[string]*drive.Permission // map permission IDs to Permissions
+
+	uploadClients     []*http.Client // authorized clients for uploading
+	uploadClientMutex *sync.Mutex    // protects uploadClients and uploadClientIndex
+	uploadClientIndex int            // index of the next client to use
 }
 
 type baseObject struct {
@@ -950,8 +958,8 @@ func (f *Fs) shouldRetry(ctx context.Context, err error) (bool, error) {
 	}
 	switch gerr := err.(type) {
 	case *googleapi.Error:
-		if gerr.Code >= 500 && gerr.Code < 600 {
-			// All 5xx errors should be retried
+		if gerr.Code == 429 || (gerr.Code >= 500 && gerr.Code < 600) {
+			// All 429 or 5xx errors should be retried
 			return true, err
 		}
 		if len(gerr.Errors) > 0 {
@@ -1302,28 +1310,39 @@ func getServiceAccountClient(ctx context.Context, opt *Options, credentialsData 
 }
 
 func createOAuthClient(ctx context.Context, opt *Options, name string, m configmap.Mapper) (*http.Client, error) {
-	var oAuthClient *http.Client
-	var err error
+	var (
+		err         error
+		oAuthClient *http.Client
+	)
 
-	// try loading service account credentials from env variable, then from a file
-	if len(opt.ServiceAccountCredentials) == 0 && opt.ServiceAccountFile != "" {
-		loadedCreds, err := os.ReadFile(env.ShellExpand(opt.ServiceAccountFile))
+	if clientID, ok := m.Get(config.ConfigClientID); ok && clientID != "" {
+		oAuthClient, _, err = oauthutil.NewClientWithBaseClient(ctx, name, m, driveConfig, getClient(ctx, opt))
 		if err != nil {
-			return nil, fmt.Errorf("error opening service account credentials file: %w", err)
+			return nil, fmt.Errorf("failed to create oauth client: %w", err)
 		}
-		opt.ServiceAccountCredentials = string(loadedCreds)
-	}
-	if opt.ServiceAccountCredentials != "" {
+
+	} else if opt.ServiceAccountCredentials != "" || opt.ServiceAccountFile != "" {
+		// try loading service account credentials from env variable, then from a file
+		if opt.ServiceAccountCredentials == "" && opt.ServiceAccountFile != "" {
+			loadedCreds, err := os.ReadFile(env.ShellExpand(opt.ServiceAccountFile))
+			if err != nil {
+				return nil, fmt.Errorf("error opening service account credentials file: %w", err)
+			}
+			opt.ServiceAccountCredentials = string(loadedCreds)
+		}
+
 		oAuthClient, err = getServiceAccountClient(ctx, opt, []byte(opt.ServiceAccountCredentials))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create oauth client from service account: %w", err)
 		}
+
 	} else if opt.EnvAuth {
 		scopes := driveScopes(opt.Scope)
 		oAuthClient, err = google.DefaultClient(ctx, scopes...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create client from environment: %w", err)
 		}
+
 	} else {
 		oauthutil.SharedClientIDWarning(name, "Google Drive", "https://rclone.org/drive/#making-your-own-client-id", m)
 		oAuthClient, _, err = oauthutil.NewClientWithBaseClient(ctx, name, m, driveConfig, getClient(ctx, opt))
@@ -1428,11 +1447,25 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 		DirModTimeUpdatesOnWrite: false, // FIXME need to check!
 	}).Fill(ctx, f)
 
-	// Create a new authorized Drive client.
 	f.client = oAuthClient
+
+	f.uploadClients, err = loadOAuthClients(ctx, opt, name, m)
+	if err != nil {
+		fs.Errorf(f, "Failed to load upload clients: %v", err)
+		f.uploadClients = []*http.Client{f.client}
+	}
+	f.uploadClientIndex = 0
+	f.uploadClientMutex = new(sync.Mutex)
+
+	// Create a new authorized Drive client.
 	f.svc, err = drive.NewService(context.Background(), option.WithHTTPClient(f.client))
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create Drive client: %w", err)
+	}
+
+	f.activitySvc, err = driveactivity.NewService(context.Background(), option.WithHTTPClient(f.client))
+	if err != nil {
+		return nil, fmt.Errorf("couldn't create Drive Activity client: %w", err)
 	}
 
 	if f.opt.V2DownloadMinSize >= 0 {
@@ -3249,10 +3282,12 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 		// get the StartPageToken early so all changes from now on get processed
 		startPageToken, err := f.changeNotifyStartPageToken(ctx)
 		if err != nil {
-			fs.Infof(f, "Failed to get StartPageToken: %s", err)
+			fs.Infof(f, "Failed to get changeNotify StartPageToken: %v", err)
 		}
-		var ticker *time.Ticker
-		var tickerC <-chan time.Time
+		var (
+			ticker  *time.Ticker
+			tickerC <-chan time.Time
+		)
 		for {
 			select {
 			case pollInterval, ok := <-pollIntervalChan:
@@ -3274,121 +3309,19 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 				if startPageToken == "" {
 					startPageToken, err = f.changeNotifyStartPageToken(ctx)
 					if err != nil {
-						fs.Infof(f, "Failed to get StartPageToken: %s", err)
+						fs.Infof(f, "Failed to get changeNotify StartPageToken: %v", err)
 						continue
 					}
 				}
 				fs.Debugf(f, "Checking for changes on remote")
 				startPageToken, err = f.changeNotifyRunner(ctx, notifyFunc, startPageToken)
 				if err != nil {
-					fs.Infof(f, "Change notify listener failure: %s", err)
+					fs.Errorf(f, "Change notify listener failure: %v", err)
 				}
+				// f.changeActivityRunner(ctx, fromTime, toTime, notifyFunc)
 			}
 		}
 	}()
-}
-
-func (f *Fs) changeNotifyStartPageToken(ctx context.Context) (pageToken string, err error) {
-	var startPageToken *drive.StartPageToken
-	err = f.pacer.Call(func() (bool, error) {
-		changes := f.svc.Changes.GetStartPageToken().SupportsAllDrives(true)
-		if f.isTeamDrive {
-			changes.DriveId(f.opt.TeamDriveID)
-		}
-		startPageToken, err = changes.Context(ctx).Do()
-		return f.shouldRetry(ctx, err)
-	})
-	if err != nil {
-		return
-	}
-	return startPageToken.StartPageToken, nil
-}
-
-func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.EntryType), startPageToken string) (newStartPageToken string, err error) {
-	pageToken := startPageToken
-	for {
-		var changeList *drive.ChangeList
-
-		err = f.pacer.Call(func() (bool, error) {
-			changesCall := f.svc.Changes.List(pageToken).
-				Fields("nextPageToken,newStartPageToken,changes(fileId,file(name,parents,mimeType))")
-			if f.opt.ListChunk > 0 {
-				changesCall.PageSize(f.opt.ListChunk)
-			}
-			changesCall.SupportsAllDrives(true)
-			changesCall.IncludeItemsFromAllDrives(true)
-			if f.isTeamDrive {
-				changesCall.DriveId(f.opt.TeamDriveID)
-			}
-			// If using appDataFolder then need to add Spaces
-			if f.rootFolderID == "appDataFolder" {
-				changesCall.Spaces("appDataFolder")
-			}
-			changesCall.RestrictToMyDrive(!f.opt.SharedWithMe)
-			changeList, err = changesCall.Context(ctx).Do()
-			return f.shouldRetry(ctx, err)
-		})
-		if err != nil {
-			return
-		}
-
-		type entryType struct {
-			path      string
-			entryType fs.EntryType
-		}
-		var pathsToClear []entryType
-		for _, change := range changeList.Changes {
-			// find the previous path
-			if path, ok := f.dirCache.GetInv(change.FileId); ok {
-				if change.File != nil && change.File.MimeType != driveFolderType {
-					pathsToClear = append(pathsToClear, entryType{path: path, entryType: fs.EntryObject})
-				} else {
-					pathsToClear = append(pathsToClear, entryType{path: path, entryType: fs.EntryDirectory})
-				}
-			}
-
-			// find the new path
-			if change.File != nil {
-				change.File.Name = f.opt.Enc.ToStandardName(change.File.Name)
-				changeType := fs.EntryDirectory
-				if change.File.MimeType != driveFolderType {
-					changeType = fs.EntryObject
-				}
-
-				// translate the parent dir of this object
-				if len(change.File.Parents) > 0 {
-					for _, parent := range change.File.Parents {
-						if parentPath, ok := f.dirCache.GetInv(parent); ok {
-							// and append the drive file name to compute the full file name
-							newPath := path.Join(parentPath, change.File.Name)
-							// this will now clear the actual file too
-							pathsToClear = append(pathsToClear, entryType{path: newPath, entryType: changeType})
-						}
-					}
-				} else { // a true root object that is changed
-					pathsToClear = append(pathsToClear, entryType{path: change.File.Name, entryType: changeType})
-				}
-			}
-		}
-
-		visitedPaths := make(map[string]struct{})
-		for _, entry := range pathsToClear {
-			if _, ok := visitedPaths[entry.path]; ok {
-				continue
-			}
-			visitedPaths[entry.path] = struct{}{}
-			notifyFunc(entry.path, entry.entryType)
-		}
-
-		switch {
-		case changeList.NewStartPageToken != "":
-			return changeList.NewStartPageToken, nil
-		case changeList.NextPageToken != "":
-			pageToken = changeList.NextPageToken
-		default:
-			return
-		}
-	}
 }
 
 // DirCacheFlush resets the directory cache - used in testing as an
@@ -3419,42 +3352,71 @@ func (f *Fs) changeChunkSize(chunkSizeString string) (err error) {
 }
 
 func (f *Fs) changeServiceAccountFile(ctx context.Context, file string) (err error) {
-	fs.Debugf(nil, "Changing Service Account File from %s to %s", f.opt.ServiceAccountFile, file)
 	if file == f.opt.ServiceAccountFile {
 		return nil
 	}
+
+	fs.Debugf(nil, "Changing Service Account File from %s to %s", f.opt.ServiceAccountFile, file)
+
+	uploadClientMutex := f.uploadClientMutex
+	uploadClientMutex.Lock()
+	defer uploadClientMutex.Unlock()
+
 	oldSvc := f.svc
+	oldActivitySvc := f.activitySvc
 	oldv2Svc := f.v2Svc
 	oldOAuthClient := f.client
+	oldUploadClients := f.uploadClients
 	oldFile := f.opt.ServiceAccountFile
 	oldCredentials := f.opt.ServiceAccountCredentials
+
 	defer func() {
-		// Undo all the changes instead of doing selective undo's
+		// Undo all the changes instead of doing selective undo
 		if err != nil {
 			f.svc = oldSvc
+			f.activitySvc = oldActivitySvc
 			f.v2Svc = oldv2Svc
 			f.client = oldOAuthClient
+			f.uploadClients = oldUploadClients
 			f.opt.ServiceAccountFile = oldFile
 			f.opt.ServiceAccountCredentials = oldCredentials
 		}
 	}()
+
 	f.opt.ServiceAccountFile = file
 	f.opt.ServiceAccountCredentials = ""
 	oAuthClient, err := createOAuthClient(ctx, &f.opt, f.name, f.m)
 	if err != nil {
 		return fmt.Errorf("drive: failed when making oauth client: %w", err)
 	}
+
 	f.client = oAuthClient
+
+	f.uploadClients, err = loadOAuthClients(ctx, &f.opt, f.name, f.m)
+	if err != nil {
+		fs.Errorf(nil, "Failed to load upload clients: %v", err)
+		f.uploadClients = []*http.Client{f.client}
+	}
+	f.uploadClientIndex = 0
+
+	// Create a new authorized Drive client.
 	f.svc, err = drive.NewService(context.Background(), option.WithHTTPClient(f.client))
 	if err != nil {
 		return fmt.Errorf("couldn't create Drive client: %w", err)
 	}
+
+	f.activitySvc, err = driveactivity.NewService(context.Background(), option.WithHTTPClient(f.client))
+	if err != nil {
+		return fmt.Errorf("couldn't create Drive Activity client: %w", err)
+	}
+
 	if f.opt.V2DownloadMinSize >= 0 {
 		f.v2Svc, err = drive_v2.NewService(context.Background(), option.WithHTTPClient(f.client))
 		if err != nil {
 			return fmt.Errorf("couldn't create Drive v2 client: %w", err)
 		}
 	}
+
 	return nil
 }
 
