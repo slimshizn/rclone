@@ -9,7 +9,6 @@ import (
 	"io"
 	iofs "io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/lib/join"
 	"github.com/rclone/rclone/lib/readers"
 	"golang.org/x/text/unicode/norm"
 )
@@ -273,9 +273,9 @@ cause disk fragmentation and can be slow to work with.`,
 				Help: `Disable setting modtime.
 
 Normally rclone updates modification time of files after they are done
-uploading. This can cause permissions issues on Linux platforms when 
+uploading. This can cause permissions issues on Linux platforms when
 the user rclone is running as does not own the file uploaded, such as
-when copying to a CIFS mount owned by another user. If this option is 
+when copying to a CIFS mount owned by another user. If this option is
 enabled, rclone will no longer update the modtime after copying a file.`,
 				Default:  false,
 				Advanced: true,
@@ -471,6 +471,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		// return an error with an fs which points to the parent
 		return f, fs.ErrorIsFile
 	}
+
 	return f, nil
 }
 
@@ -652,8 +653,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 				break
 			}
 			if err == nil {
+				// TODO: Parallelise this loop
 				for _, name := range names {
-					namepath := filepath.Join(fsDirPath, name)
+					namepath := join.FilePathJoin(fsDirPath, name)
 					fi, fierr := os.Lstat(namepath)
 					if os.IsNotExist(fierr) {
 						// skip entry removed by a concurrent goroutine
@@ -680,6 +682,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			return nil, fmt.Errorf("failed to read directory entry: %w", err)
 		}
 
+		// TODO: Parallelise this loop
 		for _, fi := range fis {
 			name := fi.Name()
 			mode := fi.Mode()
@@ -690,7 +693,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			}
 			// Follow symlinks if required
 			if f.opt.FollowSymlinks && (mode&symlinkFlag) != 0 {
-				localPath := filepath.Join(fsDirPath, name)
+				localPath := join.FilePathJoin(fsDirPath, name)
 				fi, err = os.Stat(localPath)
 				// Quietly skip errors on excluded files and directories
 				if err != nil && useFilter && !filter.IncludeRemote(newRemote) {
@@ -742,7 +745,8 @@ func (f *Fs) cleanRemote(dir, filename string) (remote string) {
 	if f.opt.UTFNorm {
 		filename = norm.NFC.String(filename)
 	}
-	remote = path.Join(dir, f.opt.Enc.ToStandardName(filename))
+
+	remote = join.PathJoin(dir, f.opt.Enc.ToStandardName(filename))
 
 	if !utf8.ValidString(filename) {
 		f.warnedMu.Lock()
@@ -752,11 +756,12 @@ func (f *Fs) cleanRemote(dir, filename string) (remote string) {
 		}
 		f.warnedMu.Unlock()
 	}
+
 	return
 }
 
 func (f *Fs) localPath(name string) string {
-	return filepath.Join(f.root, filepath.FromSlash(f.opt.Enc.FromStandardPath(name)))
+	return join.FilePathJoin(f.root, filepath.FromSlash(f.opt.Enc.FromStandardPath(name)))
 }
 
 // Put the Object to the local filesystem
