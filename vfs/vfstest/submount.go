@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -61,8 +62,10 @@ func (r *Run) startMountSubProcess() {
 		fs.Fatal(nil, fmt.Sprint(err))
 	}
 
-	// Re-run this executable with a new option -run-mount
-	args := append(os.Args, "-run-mount", string(opts))
+	// Re-run this executable with a new option -run-mount, and with -test.run
+	// set so that it runs only the test that started it. A later -test.run
+	// replaces an earlier one.
+	args := append(os.Args, "-test.run="+testRunPattern(r.testName), "-run-mount", string(opts))
 	r.cmd = exec.Command(args[0], args[1:]...)
 	r.cmd.Stderr = os.Stderr
 	r.out, err = r.cmd.StdinPipe()
@@ -93,6 +96,16 @@ func (r *Run) startMountSubProcess() {
 	}
 
 	fs.Logf(nil, "startMountSubProcess: end")
+}
+
+// testRunPattern returns the -test.run pattern that matches only the test or
+// subtest called name, as returned by testing.T.Name.
+func testRunPattern(name string) string {
+	elements := strings.Split(name, "/")
+	for i, element := range elements {
+		elements[i] = "^" + regexp.QuoteMeta(element) + "$"
+	}
+	return strings.Join(elements, "/")
 }
 
 // Find a free path to run the mount on
