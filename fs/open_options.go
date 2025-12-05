@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -307,6 +308,39 @@ func (o MetadataOption) String() string {
 
 // Mandatory returns whether the option must be parsed or can be ignored
 func (o MetadataOption) Mandatory() bool {
+	return false
+}
+
+// OwnerOption is an Option which asks a backend that declares
+// Features.WriteOwner to give the regular file it writes an owner and
+// permission bits before Put or Update returns.
+//
+// A backend that declares WriteOwner sets UID, GID and the permission
+// bits of Mode on the file, or returns an error. A caller sending it
+// without Features.WriteOwner gets no such promise. The one exception
+// is an owner that a process which is not root may not set: it is
+// skipped and the mode still applies.
+//
+// Only operations.CopyWithOwner sends it, never with --metadata and
+// never for a name ending in .rclonelink.
+type OwnerOption struct {
+	UID  uint32      // user id of the owner
+	GID  uint32      // group id of the owner
+	Mode os.FileMode // only the permission bits are used
+}
+
+// Header formats the option as an http header
+func (o *OwnerOption) Header() (key string, value string) {
+	return "", ""
+}
+
+// String formats the option into human-readable form
+func (o *OwnerOption) String() string {
+	return fmt.Sprintf("OwnerOption(uid=%d, gid=%d, mode=%#o)", o.UID, o.GID, o.Mode.Perm())
+}
+
+// Mandatory returns whether the option must be parsed or can be ignored
+func (o *OwnerOption) Mandatory() bool {
 	return false
 }
 

@@ -38,6 +38,7 @@ type copy struct {
 	tr            *accounting.Transfer // accounting for the transfer
 	inplace       bool                 // set if we are updating inplace and not using a partial name
 	remoteForCopy string               // the name used for the transfer, either remote or remote+".partial"
+	owner         *fs.OwnerOption      // owner to send with the upload, nil if none is sent
 }
 
 // Used to remove a failed copy
@@ -114,6 +115,18 @@ func (c *copy) checkPartial(ctx context.Context) (remoteForCopy string, inplace 
 	return remoteForCopy, false, nil
 }
 
+// ownerToSend returns owner if it can travel with the upload, else nil
+//
+// It must be called after checkPartial. The upload carries the owner
+// only when the destination applies it, the upload is staged under a
+// partial name, and Copy passes the upload options to Put.
+func (c *copy) ownerToSend(owner *fs.OwnerOption) *fs.OwnerOption {
+	if owner == nil || !c.dstFeatures.WriteOwner || c.ci.Metadata || c.src.Size() < 0 || c.inplace || strings.HasSuffix(c.remoteForCopy, ".rclonelink") {
+		return nil
+	}
+	return owner
+}
+
 // Check to see if we have hit max transfer or max errors limits
 func (c *copy) checkLimits(ctx context.Context) (err error) {
 	if c.ci.MaxErrors > 0 && accounting.Stats(ctx).GetTotalErrors() >= int64(c.ci.MaxErrors) {
@@ -144,7 +157,8 @@ func (c *copy) checkLimits(ctx context.Context) (err error) {
 func (c *copy) serverSideCopy(ctx context.Context) (actionTaken string, newDst fs.Object, err error) {
 	doCopy := c.dstFeatures.Copy
 	serverSideCopyOK := false
-	if doCopy == nil {
+	if doCopy == nil || c.owner != nil {
+		// server-side copy takes no upload options, so it can't carry the owner
 		serverSideCopyOK = false
 	} else if SameConfig(c.src.Fs(), c.f) {
 		serverSideCopyOK = true
@@ -263,6 +277,9 @@ func (c *copy) manualCopy(ctx context.Context) (actionTaken string, newDst fs.Ob
 	if c.ci.MetadataSet != nil {
 		uploadOptions = append(uploadOptions, fs.MetadataOption(c.ci.MetadataSet))
 	}
+	if c.owner != nil {
+		uploadOptions = append(uploadOptions, c.owner)
+	}
 
 	// Options for the download
 	downloadOptions := []fs.OpenOption{c.hashOption}
@@ -270,7 +287,8 @@ func (c *copy) manualCopy(ctx context.Context) (actionTaken string, newDst fs.Ob
 		downloadOptions = append(downloadOptions, option)
 	}
 
-	if doMultiThreadCopy(ctx, c.f, c.src) {
+	// multi-thread copy can't carry the owner as its upload finishes without Put or Update
+	if c.owner == nil && doMultiThreadCopy(ctx, c.f, c.src) {
 		actionTaken, newDst, err = c.multiThreadCopy(ctx, uploadOptions)
 		if !errors.Is(err, fs.ErrorRangeIgnored) {
 			return actionTaken, newDst, err
@@ -401,6 +419,21 @@ func (c *copy) copy(ctx context.Context) (newDst fs.Object, err error) {
 // It returns the destination object if possible.  Note that this may
 // be nil.
 func Copy(ctx context.Context, f fs.Fs, dst fs.Object, remote string, src fs.Object) (newDst fs.Object, err error) {
+	newDst, _, err = CopyWithOwner(ctx, f, dst, remote, src, nil)
+	return newDst, err
+}
+
+// CopyWithOwner copies src like Copy and also reports whether owner went with the upload.
+//
+// It sends owner to the destination only when the destination declares
+// Features.WriteOwner, --metadata is off, the size of src is known, and
+// the upload is staged under a partial name that does not end in
+// .rclonelink. It then skips server-side copy and multi-thread copy,
+// which can't carry it. ownerSet is true when the destination applied
+// owner to the file before it was renamed to its final name. In every
+// other case, including a nil owner and a dry run, it behaves exactly
+// like Copy and ownerSet is false.
+func CopyWithOwner(ctx context.Context, f fs.Fs, dst fs.Object, remote string, src fs.Object, owner *fs.OwnerOption) (newDst fs.Object, ownerSet bool, err error) {
 	ci := fs.GetConfig(ctx)
 	tr := accounting.Stats(ctx).NewTransfer(src, f)
 	defer func() {
@@ -409,7 +442,7 @@ func Copy(ctx context.Context, f fs.Fs, dst fs.Object, remote string, src fs.Obj
 	if SkipDestructive(ctx, src, "copy") {
 		in := tr.Account(ctx, nil)
 		in.DryRun(src.Size())
-		return newDst, nil
+		return newDst, false, nil
 	}
 	c := &copy{
 		f:           f,
@@ -431,10 +464,12 @@ func Copy(ctx context.Context, f fs.Fs, dst fs.Object, remote string, src fs.Obj
 	// If so set the flag and update the name we use for the copy
 	c.remoteForCopy, c.inplace, err = c.checkPartial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	c.owner = c.ownerToSend(owner)
 	// Do the copy now everything is set up
-	return c.copy(ctx)
+	newDst, err = c.copy(ctx)
+	return newDst, err == nil && c.owner != nil, err
 }
 
 // CopyFile moves a single file possibly to a new name

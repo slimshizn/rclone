@@ -493,3 +493,32 @@ total 1048578
 If the file has no metadata it will be returned as `{}` and if there
 is an error reading the metadata the error will be returned as
 `{"error":"error string"}`.
+
+### VFS File Ownership
+
+On Unix-like systems, with `--vfs-cache-mode writes` or `full` and
+`--vfs-skip-metadata=false`, a file that the cache uploads to the
+local backend, to hasher, crypt, compress or combine over it, or to a
+union whose writable upstreams are all of these (its read-only
+upstreams may be of any type), appears under its name already carrying
+`--uid`, `--gid` and `--file-perms`. If they cannot be set, the file
+stays in the cache and the upload is retried, logging an ERROR each
+time; with `--vfs-write-back 0` the error is returned when the file is
+closed and the upload is retried at the next close or the next start.
+Other uploads - with `--metadata`, `--inplace`, symlinks stored as
+`.rclonelink`, chunker, compress over a remote without streaming
+uploads, unions with a read-only upstream that can neither move nor
+copy, and remotes that upload in place - set them after a normal
+upload, and not at all when an interrupted upload is replayed at mount
+start. A mount not run as root skips an owner it may not set and still
+sets the mode. `--disable WriteOwner` returns a mount to the behaviour
+of the other uploads.
+
+An upload that overwrites an existing file in a union goes through the
+same staging, so its placement follows the union's create policy.
+Compress keeps the owner read bit on the files it writes, since it
+reads them back. The staged name is predictable and root sets the owner
+and mode of the file it opens, so the mount's `--uid` and `--gid` are
+trusted like root for the directories the VFS creates on the remote: a
+principal that can write one can plant a link at a staged name and have
+root write through it and change the owner and mode of its target.

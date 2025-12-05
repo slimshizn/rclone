@@ -197,3 +197,18 @@ func ownerToSet(uid, gid int) (setUID, setGID int) {
 	}
 	return uid, gid
 }
+
+// applyOwner gives the open file f the owner and the permission bits of
+// owner. An owner that only root may set is skipped, as in
+// writeMetadataToFile, and the permission bits still apply.
+func applyOwner(f *os.File, owner *fs.OwnerOption) error {
+	if setUID, setGID := ownerToSet(int(owner.UID), int(owner.GID)); setUID < 0 && setGID < 0 {
+		fs.Debugf(f.Name(), "Not setting ownership %d.%d: only root can", owner.UID, owner.GID)
+	} else if err := f.Chown(setUID, setGID); err != nil {
+		return fmt.Errorf("failed to set owner: %w", err)
+	}
+	if err := f.Chmod(owner.Mode.Perm()); err != nil {
+		return fmt.Errorf("failed to set owner: failed to change permissions: %w", err)
+	}
+	return nil
+}

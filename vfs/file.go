@@ -536,10 +536,24 @@ func (f *File) setSize(n int64) {
 }
 
 // Update the object when written and add it to the directory
-func (f *File) setObject(o fs.Object) {
+//
+// ownerSet is true when the upload already gave the object the mount's
+// owner and mode, so they are not set again.
+func (f *File) setObject(o fs.Object, ownerSet bool) {
 	f.mu.Lock()
 	f.o = o
 	f._setIsLink()
+	if do, ok := f.o.(fs.SetMetadataer); ok && !f.d.vfs.Opt.SkipMetadata && !ownerSet {
+		owner := f.d.vfs.Opt.OwnerOption()
+		err := do.SetMetadata(f.ctx, fs.Metadata{
+			"uid":  fmt.Sprintf("%d", owner.UID),
+			"gid":  fmt.Sprintf("%d", owner.GID),
+			"mode": fmt.Sprintf("%#o", owner.Mode),
+		})
+		if err != nil {
+			fs.Debugf(f._path(), "Failed to set file metadata: %v", err)
+		}
+	}
 	_ = f._applyPendingModTime()
 	d := f.d
 	f.mu.Unlock()

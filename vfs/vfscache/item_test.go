@@ -151,7 +151,7 @@ func TestItemTruncateNew(t *testing.T) {
 
 	// Check the Close callback works
 	callbackCalled := false
-	callback := func(o fs.Object) {
+	callback := func(o fs.Object, _ bool) {
 		callbackCalled = true
 		assert.Equal(t, "potato", o.Remote())
 		assert.Equal(t, int64(100), o.Size())

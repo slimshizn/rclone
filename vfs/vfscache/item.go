@@ -128,8 +128,10 @@ func (info *Info) clean() {
 	info.ATime = info.ModTime
 }
 
-// StoreFn is called back with an object after it has been uploaded
-type StoreFn func(fs.Object)
+// StoreFn is called back with an object after it has been uploaded.
+// ownerSet is true when the upload gave the object the mount's owner
+// and mode before it was renamed to its final name.
+type StoreFn func(o fs.Object, ownerSet bool)
 
 // newItem returns an item for the cache
 func newItem(c *Cache, name string) (item *Item) {
@@ -649,10 +651,15 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 
 	// Object has disappeared if cacheObj == nil
+	ownerSet := false
 	if cacheObj != nil {
 		o, name := item.o, item.name
+		var owner *fs.OwnerOption
+		if !item.c.opt.SkipMetadata {
+			owner = item.c.opt.OwnerOption()
+		}
 		unlockMutexForCall(&item.mu, func() {
-			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
+			o, ownerSet, err = operations.CopyWithOwner(ctx, item.c.fremote, o, name, cacheObj, owner)
 		})
 		if err != nil {
 			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
@@ -673,7 +680,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		// Write the object back to the VFS layer last with mutex unlocked
 		o := item.o
 		item.mu.Unlock()
-		storeFn(o)
+		storeFn(o, ownerSet)
 		item.mu.Lock()
 	}
 

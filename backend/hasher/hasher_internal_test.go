@@ -1,13 +1,20 @@
 package hasher
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
+	_ "github.com/rclone/rclone/backend/local"
+	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -176,3 +183,37 @@ func (f *Fs) InternalTest(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+// TestWriteOwner checks the wrapper declares WriteOwner only over a
+// remote that declares it, and that an OwnerOption reaches the files it
+// writes.
+func TestWriteOwner(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "plan9", "js":
+		t.Skipf("local does not set owners on %s", runtime.GOOS)
+	}
+	uid, gid := fstest.OwnerTestIDs()
+	owner := &fs.OwnerOption{UID: uid, GID: gid, Mode: 0o751}
+	put := func(t *testing.T, f fs.Fs) {
+		t.Helper()
+		data := []byte("hello owner")
+		src := object.NewStaticObjectInfo("dir/file.txt", time.Now(), int64(len(data)), true, nil, nil)
+		_, err := f.Put(context.Background(), bytes.NewReader(data), src, owner)
+		require.NoError(t, err)
+	}
+
+	t.Run("over-local", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := fs.NewFs(context.Background(), ":hasher,remote='"+dir+"',max_age=0:")
+		require.NoError(t, err)
+		assert.True(t, f.Features().WriteOwner)
+		put(t, f)
+		fstest.RequireOwnedFiles(t, dir, uid, gid, 0o751)
+	})
+
+	t.Run("over-memory", func(t *testing.T) {
+		f, err := fs.NewFs(context.Background(), ":hasher,remote=\":memory:"+strings.ReplaceAll(t.Name(), "/", "_")+"\",max_age=0:")
+		require.NoError(t, err)
+		assert.False(t, f.Features().WriteOwner)
+	})
+}

@@ -283,12 +283,18 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		UserDirMetadata:          true,
 		DirModTimeUpdatesOnWrite: true,
 		PartialUploads:           true,
+		WriteOwner:               true,
 	}).Fill(ctx, f).Mask(ctx, wrappedFs).WrapsFs(f, wrappedFs)
 	// We support reading MIME types no matter the wrapped fs
 	f.features.ReadMimeType = true
 	// We can only support putstream if we have serverside copy or move
 	if !operations.CanServerSideMove(wrappedFs) {
 		f.features.Disable("PutStream")
+	}
+	// Large files are spooled to a temporary file and put without options
+	// when the wrapped remote can't stream, so it can't carry an owner
+	if wrappedFs.Features().PutStream == nil {
+		f.features.WriteOwner = false
 	}
 	// Enable ListP always
 	f.features.ListP = f.ListP
@@ -697,12 +703,34 @@ func (f *Fs) putMetadata(ctx context.Context, meta *ObjectMetadata, src fs.Objec
 	return mo, nil
 }
 
+// readableOwner returns options with the mode of every owner option made
+// readable by its owner. Compress reads back the data to verify its hash and
+// the metadata object on every lookup, so it can't leave them unreadable.
+func readableOwner(options []fs.OpenOption) []fs.OpenOption {
+	var out []fs.OpenOption
+	for i, opt := range options {
+		if o, ok := opt.(*fs.OwnerOption); ok && o.Mode&0o400 == 0 {
+			if out == nil {
+				out = append([]fs.OpenOption(nil), options...)
+			}
+			owner := *o
+			owner.Mode |= 0o400
+			out[i] = &owner
+		}
+	}
+	if out == nil {
+		return options
+	}
+	return out
+}
+
 // This function will put both the data and metadata for an Object.
 // putData is the function used for data, while putMeta is the function used for metadata.
 // The putData function will only be used when the object is not compressible if the
 // data is compressible this parameter will be ignored.
 func (f *Fs) putWithCustomFunctions(ctx context.Context, in io.Reader, src fs.ObjectInfo, options []fs.OpenOption,
 	putData putFn, putMeta putFn, compressible bool, mimeType string) (*Object, error) {
+	options = readableOwner(options)
 	// Put file then metadata
 	var dataObject fs.Object
 	var meta *ObjectMetadata

@@ -232,7 +232,7 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	writeCloseErr := fh.pipeWriter.CloseWithError(reason)
 	err = <-fh.result
 	if err == nil {
-		fh.file.setObject(fh.o)
+		fh.file.setObject(fh.o, false)
 		err = writeCloseErr
 	} else {
 		if fh.file.getObject() == nil {

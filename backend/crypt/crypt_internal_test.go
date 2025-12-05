@@ -6,12 +6,18 @@ import (
 	"crypto/md5"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	_ "github.com/rclone/rclone/backend/local"
+	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -138,4 +144,38 @@ func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("ObjectInfo", func(t *testing.T) { testObjectInfo(t, f, false) })
 	t.Run("ObjectInfoWrap", func(t *testing.T) { testObjectInfo(t, f, true) })
 	t.Run("ComputeHash", func(t *testing.T) { testComputeHash(t, f) })
+}
+
+// TestWriteOwner checks the wrapper declares WriteOwner only over a
+// remote that declares it, and that an OwnerOption reaches the files it
+// writes.
+func TestWriteOwner(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "plan9", "js":
+		t.Skipf("local does not set owners on %s", runtime.GOOS)
+	}
+	uid, gid := fstest.OwnerTestIDs()
+	owner := &fs.OwnerOption{UID: uid, GID: gid, Mode: 0o751}
+	put := func(t *testing.T, f fs.Fs) {
+		t.Helper()
+		data := []byte("hello owner")
+		src := object.NewStaticObjectInfo("dir/file.txt", time.Now(), int64(len(data)), true, nil, nil)
+		_, err := f.Put(context.Background(), bytes.NewReader(data), src, owner)
+		require.NoError(t, err)
+	}
+
+	t.Run("over-local", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := fs.NewFs(context.Background(), ":crypt,remote='"+dir+"',password='"+obscure.MustObscure("crypt")+"':")
+		require.NoError(t, err)
+		assert.True(t, f.Features().WriteOwner)
+		put(t, f)
+		fstest.RequireOwnedFiles(t, dir, uid, gid, 0o751)
+	})
+
+	t.Run("over-memory", func(t *testing.T) {
+		f, err := fs.NewFs(context.Background(), ":crypt,remote=\":memory:"+strings.ReplaceAll(t.Name(), "/", "_")+"\",password='"+obscure.MustObscure("crypt")+"':")
+		require.NoError(t, err)
+		assert.False(t, f.Features().WriteOwner)
+	})
 }

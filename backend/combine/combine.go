@@ -239,6 +239,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 		UserDirMetadata:          true,
 		DirModTimeUpdatesOnWrite: true,
 		PartialUploads:           true,
+		WriteOwner:               true,
 	}).Fill(ctx, f)
 	canMove, slowHash := true, false
 	for _, u := range f.upstreams {

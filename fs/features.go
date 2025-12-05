@@ -28,6 +28,7 @@ type Features struct {
 	SlowHash                 bool // if calling Hash() generally takes an extra transaction
 	ReadMetadata             bool // can read metadata from objects
 	WriteMetadata            bool // can write metadata to objects
+	WriteOwner               bool // Put and Update apply an OwnerOption to a regular file before they return, or fail
 	UserMetadata             bool // can read/write general purpose metadata
 	ReadDirMetadata          bool // can read metadata from directories (implements Directory.Metadata)
 	WriteDirMetadata         bool // can write metadata to directories (implements Directory.SetMetadata)
@@ -383,6 +384,7 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	ft.WriteMimeType = ft.WriteMimeType && mask.WriteMimeType
 	ft.ReadMetadata = ft.ReadMetadata && mask.ReadMetadata
 	ft.WriteMetadata = ft.WriteMetadata && mask.WriteMetadata
+	ft.WriteOwner = ft.WriteOwner && mask.WriteOwner
 	ft.UserMetadata = ft.UserMetadata && mask.UserMetadata
 	ft.ReadDirMetadata = ft.ReadDirMetadata && mask.ReadDirMetadata
 	ft.WriteDirMetadata = ft.WriteDirMetadata && mask.WriteDirMetadata
