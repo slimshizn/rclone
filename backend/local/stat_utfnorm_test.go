@@ -16,7 +16,9 @@ import (
 )
 
 // With --local-unicode-normalization the listing reports on-disk names as
-// NFC, so a Stat miss on a raw leaf is not proof that the name is absent.
+// NFC, so a Stat miss on a raw leaf is not proof that the name is absent and
+// a Stat hit on a non-ASCII leaf may be one of several names the listing
+// merges into one.
 func TestStatUTFNormMiss(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs a filesystem that keeps NFD and NFC names distinct, which only Linux guarantees")
@@ -38,8 +40,14 @@ func TestStatUTFNormMiss(t *testing.T) {
 			require.True(t, ok, "local must implement fs.Stater")
 
 			entry, err := stater.Stat(ctx, "", nfd)
-			require.NoError(t, err)
-			assert.NotNil(t, entry)
+			if utfNorm {
+				assert.Nil(t, entry)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, fs.ErrorNotImplemented)
+			} else {
+				require.NoError(t, err)
+				assert.NotNil(t, entry)
+			}
 
 			entry, err = stater.Stat(ctx, "", nfc)
 			assert.Nil(t, entry)
@@ -114,6 +122,99 @@ func TestStatLinkSuffixMiss(t *testing.T) {
 			require.Error(t, err)
 			assert.ErrorIs(t, err, os.ErrNotExist)
 			assert.NotErrorIs(t, err, fs.ErrorNotImplemented)
+		})
+	}
+}
+
+// With --local-unicode-normalization a Stat hit on a leaf holding any
+// non-ASCII byte is not proof that the listing holds one entry by that name:
+// the listing merges names that differ only in normalization form.
+func TestStatUnsureNonASCIIHit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	nfc := norm.NFC.String("é.txt")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, nfc), []byte("data"), 0o666))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "plain.txt"), []byte("data"), 0o666))
+	f, err := NewFs(ctx, "local", dir, configmap.Simple{
+		"unicode_normalization": "true",
+	})
+	require.NoError(t, err)
+	stater, ok := f.(fs.Stater)
+	require.True(t, ok, "local must implement fs.Stater")
+
+	entry, err := stater.Stat(ctx, "", nfc)
+	assert.Nil(t, entry)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, fs.ErrorNotImplemented)
+
+	entry, err = stater.Stat(ctx, "", "plain.txt")
+	require.NoError(t, err)
+	assert.NotNil(t, entry)
+}
+
+// An explicitly case insensitive Fs may fold names, so no Stat answer proves
+// anything about the listing. Setting case_sensitive wins.
+func TestStatUnsureCaseInsensitive(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("data"), 0o666))
+
+	f, err := NewFs(ctx, "local", dir, configmap.Simple{
+		"case_insensitive": "true",
+	})
+	require.NoError(t, err)
+	stater, ok := f.(fs.Stater)
+	require.True(t, ok, "local must implement fs.Stater")
+	for _, leaf := range []string{"file", "missing"} {
+		entry, err := stater.Stat(ctx, "", leaf)
+		assert.Nil(t, entry, leaf)
+		require.Error(t, err, leaf)
+		assert.ErrorIs(t, err, fs.ErrorNotImplemented, leaf)
+	}
+
+	f, err = NewFs(ctx, "local", dir, configmap.Simple{
+		"case_insensitive": "true",
+		"case_sensitive":   "true",
+	})
+	require.NoError(t, err)
+	stater, ok = f.(fs.Stater)
+	require.True(t, ok, "local must implement fs.Stater")
+	entry, err := stater.Stat(ctx, "", "file")
+	require.NoError(t, err)
+	assert.NotNil(t, entry)
+	entry, err = stater.Stat(ctx, "", "missing")
+	assert.Nil(t, entry)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.NotErrorIs(t, err, fs.ErrorNotImplemented)
+}
+
+// With links on, the listing can show both a native file and a translated
+// symlink under one name ending in the link suffix, so Stat of such a leaf is
+// unsure whether it hits or misses.
+func TestStatUnsureLinkSuffix(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	name := "n" + fs.LinkSuffix
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o666))
+	for _, links := range []bool{true, false} {
+		t.Run("Links="+strconv.FormatBool(links), func(t *testing.T) {
+			f, err := NewFs(ctx, "local", dir, configmap.Simple{
+				"links": strconv.FormatBool(links),
+			})
+			require.NoError(t, err)
+			stater, ok := f.(fs.Stater)
+			require.True(t, ok, "local must implement fs.Stater")
+
+			entry, err := stater.Stat(ctx, "", name)
+			if links {
+				assert.Nil(t, entry)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, fs.ErrorNotImplemented)
+			} else {
+				require.NoError(t, err)
+				assert.NotNil(t, entry)
+			}
 		})
 	}
 }

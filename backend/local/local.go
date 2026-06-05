@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1399,40 +1400,101 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 	}
 }
 
+// hasNonASCII returns whether s holds a byte of 0x80 or above.
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// statSkipRecent returns fs.ErrorObjectNotFound when List hides the regular
+// file leafPath, described by fi, from dir under skip_recent. It returns an
+// error wrapping fs.ErrorNotImplemented when the time of dir can't be read.
+func (f *Fs) statSkipRecent(ctx context.Context, dir, leafPath string, fi os.FileInfo) error {
+	now := time.Now()
+	if !recentlyChanged(readTime(cTime, fi), now, 5*time.Minute) {
+		return nil
+	}
+	dirPath, err := f.localPath(dir)
+	var dirInfo os.FileInfo
+	if err == nil {
+		dirInfo, err = f.getStatScheduler().SubmitOne(ctx, dirPath, false)
+	}
+	if err != nil {
+		return fmt.Errorf("%q: entry %q is recent and the time of its directory is unknown (%v): %w", dir, leafPath, err, fs.ErrorNotImplemented)
+	}
+	if recentlyChanged(dirInfo.ModTime(), now, 3*time.Hour) {
+		return fs.ErrorObjectNotFound
+	}
+	return nil
+}
+
 // Stat returns the DirEntry for the given name
 //
-// It should return fs.ErrorNotImplemented if it can't return a DirEntry
+// It returns an error wrapping fs.ErrorNotImplemented when it can't be sure
+// that a listing of dir would show the entry, or lack it.
+//
+// FIXME a parent that can be searched but not read lets Stat find a leaf that
+// List can't return, and under a context with the filter flag the
+// IncludeRemote check before the type is known can report a directory missing
+// that List keeps. No caller passes such a context to Stat.
 func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (entry fs.DirEntry, err error) {
 	filter, useFilter := filter.GetConfig(ctx), filter.GetUseFilter(ctx)
 
 	var newRemote string
 
 	if useFilter {
-		newRemote = f.cleanRemote(dir, leaf)
+		newRemote = f.cleanRemote(dir, f.opt.Enc.FromStandardName(leaf))
 		if !filter.IncludeRemote(newRemote) {
 			return nil, fs.ErrorObjectNotFound
 		}
 	}
 
-	fsDirPath, err := f.localPath(dir)
+	leafPath, err := f.localPath(join.PathJoin(dir, leaf))
 	if err != nil {
 		return nil, err
 	}
-
-	leafPath := join.FilePathJoin(fsDirPath, leaf)
+	// A case insensitive Fs may fold names, so a lookup by name proves
+	// nothing about the listing.
+	if f.opt.CaseInsensitive && f.caseInsensitive() {
+		return nil, fmt.Errorf("%q: entry %q is looked up by name on a case insensitive remote: %w", dir, leafPath, fs.ErrorNotImplemented)
+	}
+	// The listing reports a symlink "name" as "name.rclonelink" when
+	// translating links and can show it beside a native file of that name,
+	// but only the raw leaf is looked up here.
+	if f.opt.TranslateSymlinks && strings.HasSuffix(leaf, fs.LinkSuffix) {
+		return nil, fmt.Errorf("%q: entry %q has the link suffix, a translated link listing may differ: %w", dir, leafPath, fs.ErrorNotImplemented)
+	}
 	fi, fierr := f.getStatScheduler().SubmitOne(ctx, leafPath, true)
+	if fierr == nil && f.opt.UTFNorm {
+		// The listing shows a name that differs in normalization form as
+		// leaf, so a miss after this hit may not be one for the listing.
+		defer func() {
+			if err != nil && fs.IsDefiniteMiss(err) {
+				entry, err = nil, fmt.Errorf("%q: entry %q was found by name but is not an entry, a normalized listing may show another by that name: %w", dir, leafPath, fs.ErrorNotImplemented)
+			}
+		}()
+	}
 	if fierr != nil {
 		// The listing normalizes on-disk names to NFC but leaf is looked up as
 		// given, so a miss does not prove that the listing lacks the entry.
 		if f.opt.UTFNorm && errors.Is(fierr, os.ErrNotExist) {
 			return nil, fmt.Errorf("%q: entry %q not found by name, a normalized listing may hold it: %w", dir, leafPath, fs.ErrorNotImplemented)
 		}
-		// The listing reports a symlink "name" as "name.rclonelink" when
-		// translating links, but only the raw leaf is looked up here.
-		if f.opt.TranslateSymlinks && strings.HasSuffix(leaf, fs.LinkSuffix) && errors.Is(fierr, os.ErrNotExist) {
-			return nil, fmt.Errorf("%q: entry %q not found by name, a translated link listing may hold it: %w", dir, leafPath, fs.ErrorNotImplemented)
-		}
 		return nil, fmt.Errorf("%q: fetching info about directory entry %q: %w", dir, leafPath, fierr)
+	}
+	// The listing merges names that differ only in normalization form, so a
+	// hit on a non-ASCII leaf may be one of several entries it shows as one.
+	if f.opt.UTFNorm && hasNonASCII(leaf) {
+		return nil, fmt.Errorf("%q: entry %q has a non-ASCII name, a normalized listing may merge it: %w", dir, leafPath, fs.ErrorNotImplemented)
+	}
+	if f.opt.SkipRecent && !useReadDir && fi.Mode().IsRegular() {
+		if hideErr := f.statSkipRecent(ctx, dir, leafPath, fi); hideErr != nil {
+			return nil, hideErr
+		}
 	}
 
 	name := fi.Name()
@@ -1440,9 +1502,8 @@ func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (entry fs.DirEnt
 	newRemote = f.cleanRemote(dir, name)
 
 	// Follow symlinks if required
-	if f.opt.FollowSymlinks && (mode&os.ModeSymlink) != 0 {
-		localPath := join.FilePathJoin(fsDirPath, name)
-		fi, fierr = f.getStatScheduler().SubmitOne(ctx, localPath, false)
+	if f.opt.FollowSymlinks && (mode&linkModeFlag()) != 0 {
+		fi, fierr = f.getStatScheduler().SubmitOne(ctx, leafPath, false)
 		// Quietly skip errors on excluded files and directories
 		if fierr != nil && useFilter && !filter.IncludeRemote(newRemote) {
 			return nil, fs.ErrorObjectNotFound
@@ -1450,6 +1511,15 @@ func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (entry fs.DirEnt
 
 		if fierr != nil {
 			return nil, fmt.Errorf("%q: following symlink for %q: %w", dir, leafPath, fierr)
+		}
+
+		if fi.IsDir() && slices.ContainsFunc(f.statParents(ctx, filepath.Dir(leafPath)), func(parent os.FileInfo) bool { return os.SameFile(fi, parent) }) {
+			if useFilter {
+				if include, dirErr := filter.IncludeDirectory(ctx, f)(newRemote); dirErr == nil && !include {
+					return nil, fs.ErrorObjectNotFound
+				}
+			}
+			return nil, fmt.Errorf("%q: following symlink for %q: %w", dir, leafPath, errSymlinkLoop)
 		}
 
 		mode = fi.Mode()

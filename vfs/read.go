@@ -510,3 +510,35 @@ func (fh *ReadFileHandle) Stat() (os.FileInfo, error) {
 	defer fh.mu.Unlock()
 	return fh.file, nil
 }
+
+// Fd returns a caller-owned passthrough file descriptor for the underlying
+// file, or 0 if passthrough is unavailable. When non-zero, the caller
+// (typically FileHandle.PassthroughFd in mount2) is responsible for closing
+// the fd exactly once, after the FUSE layer no longer needs it.
+func (fh *ReadFileHandle) Fd() uintptr {
+	if fh.file == nil {
+		return 0
+	}
+	o := fh.file.getObject()
+	if o == nil {
+		return 0
+	}
+	if !fh.sizeUnknown {
+		// if the file is less than 64MB, don't use the passthrough functionality
+		if fh.size < 64*1024*1024 {
+			return 0
+		}
+	}
+	if do, ok := o.(fs.Fder); ok {
+		fd, err := do.Fd(fh.file.ctx, os.O_RDONLY)
+		if err != nil {
+			if !errors.Is(err, fs.ErrorNotImplemented) {
+				fs.Errorf(fh.remote, "Failed to get fd for read: %v", err)
+			}
+			return 0
+		}
+		fs.Debugf(fh.remote, "Returning fd for read passthrough: %d", fd)
+		return fd
+	}
+	return 0
+}

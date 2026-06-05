@@ -281,6 +281,23 @@ func (f *Fs) listCachedFileInfos(ctx context.Context, fd *os.File, openDir func(
 	return nil
 }
 
+// linkModeFlag returns the mode bits that mark an entry as a link to follow
+// with copy_links: symlinks, and on Windows junctions.
+func linkModeFlag() os.FileMode {
+	if runtime.GOOS == "windows" {
+		return os.ModeSymlink | os.ModeIrregular
+	}
+	return os.ModeSymlink
+}
+
+// recentlyChanged returns whether t is set, is no more than an hour after
+// now and is less than window before it.
+//
+// It decides what skip_recent hides, for List and Stat alike.
+func recentlyChanged(t, now time.Time, window time.Duration) bool {
+	return !t.IsZero() && !t.After(now.Add(1*time.Hour)) && t.Add(window).After(now)
+}
+
 // List the objects and directories in dir into entries. The
 // entries can be returned in any order but should be for a
 // complete directory.
@@ -338,8 +355,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	fdModTime := fdStat.ModTime()
 
 	timeNow := time.Now()
-	directoryRecentlyChanged := !fdModTime.IsZero() && !fdModTime.After(timeNow.Add(1*time.Hour)) &&
-		fdModTime.Add(3*time.Hour).After(timeNow)
+	directoryRecentlyChanged := recentlyChanged(fdModTime, timeNow, 3*time.Hour)
 
 	preFilter := func(entry os.DirEntry) (cachedDirEntry, bool) {
 		cachedEntry := newCachedDirEntry(entry, f, dirRemotePrefix)
@@ -383,11 +399,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 		if entryType == 0 && f.opt.SkipRecent {
 			if directoryRecentlyChanged {
-				fileCTime := readTime(cTime, fi)
-				fileRecentlyChanged := !fileCTime.IsZero() &&
-					!fileCTime.After(timeNow.Add(1*time.Hour)) &&
-					fileCTime.Add(5*time.Minute).After(timeNow)
-				if fileRecentlyChanged {
+				if recentlyChanged(readTime(cTime, fi), timeNow, 5*time.Minute) {
 					return nil, nextNameBuf, nil
 				}
 			}
@@ -408,10 +420,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			localPath := listingLocalPrefix + name
 			mode := fi.Mode()
 			newRemote := entry.Remote()
-			symlinkFlag := os.ModeSymlink
-			if runtime.GOOS == "windows" {
-				symlinkFlag |= os.ModeIrregular
-			}
+			symlinkFlag := linkModeFlag()
 			if f.opt.FollowSymlinks && (mode&symlinkFlag) != 0 {
 				fi, err = f.getStatScheduler().SubmitOne(ctx, localPath, false)
 				if err == nil && fi.IsDir() {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +53,57 @@ func TestRemoteEscapesRoot(t *testing.T) {
 		{"/./../x", true},
 	} {
 		assert.Equal(t, test.escape, RemoteEscapesRoot(test.in), test.in)
+	}
+}
+
+// remoteEscapesRootByJoin is the join based definition RemoteEscapesRoot must
+// agree with for every input.
+func remoteEscapesRootByJoin(remote string) bool {
+	const sentinel = "\x00rootsentinel"
+	joined := path.Join(sentinel, remote)
+	return joined != sentinel && !strings.HasPrefix(joined, sentinel+"/")
+}
+
+func FuzzRemoteEscapesRoot(f *testing.F) {
+	for _, seed := range []string{
+		"", ".", "..", "a/..", "../a", "a/../..", "/..", "a//b", "./../x",
+		"a/b/../../..", "..a", "a..", "...", "a/.../b", "\x00rootsentinel/..",
+		"a/\x00/../..", "TV/Show (2019)/Season 01/Show - S01E01.mkv",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, remote string) {
+		want := remoteEscapesRootByJoin(remote)
+		if got := RemoteEscapesRoot(remote); got != want {
+			t.Fatalf("RemoteEscapesRoot(%q) = %v, want %v", remote, got, want)
+		}
+	})
+}
+
+func TestRemoteEscapesRootNoAllocs(t *testing.T) {
+	remote := "TV/Some Show Name (2019)/Season 01/Some Show Name - S01E01 - Episode Title WEBDL-1080p.mkv"
+	allocs := testing.AllocsPerRun(100, func() {
+		if RemoteEscapesRoot(remote) {
+			t.Fatal("unexpected escape")
+		}
+	})
+	assert.Zero(t, allocs, "a remote without \"..\" needs no join")
+}
+
+var escapesSink bool
+
+func BenchmarkRemoteEscapesRoot(b *testing.B) {
+	for _, bench := range []struct{ name, remote string }{
+		{"clean", "TV/Some Show Name (2019)/Season 01/Some Show Name - S01E01 - Episode Title WEBDL-1080p.mkv"},
+		{"dots", "TV/Some Show Name (2019)/Season 01/Some Show Name - S01E01 - Episode...Title.mkv"},
+		{"dotdot", "a/b/../c/d.mkv"},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				escapesSink = RemoteEscapesRoot(bench.remote)
+			}
+		})
 	}
 }
 

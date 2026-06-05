@@ -211,6 +211,20 @@ type SetMetadataer interface {
 	SetMetadata(ctx context.Context, metadata Metadata) error
 }
 
+// Fder is an optional interface for DirEntry
+type Fder interface {
+	// Fd returns a caller-owned file descriptor for the DirEntry.
+	//
+	// The returned fd is a dup of an internally managed descriptor.
+	// The caller MUST close the fd exactly once when the return value
+	// is non-zero and err is nil. On error, or when the fd is zero,
+	// the caller MUST NOT close anything.
+	//
+	// Implementations MUST return fs.ErrorNotImplemented when passthrough
+	// is unavailable on the current platform or for the specific object.
+	Fd(ctx context.Context, flags int) (uintptr, error)
+}
+
 // ObjectRefresher is an optional interface for Object
 type ObjectRefresher interface {
 	// Refresh rereads the object's metadata from the backend in place
@@ -266,6 +280,7 @@ type FullObject interface {
 	SetTierer
 	Metadataer
 	SetMetadataer
+	Fder
 }
 
 // ObjectOptionalInterfaces returns the names of supported and

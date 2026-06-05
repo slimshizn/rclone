@@ -315,3 +315,101 @@ func TestOpenDirAtReadFD_ReturnsRawFD(t *testing.T) {
 	err = unix.Fstat(statDirFD, &st)
 	require.NoError(t, err)
 }
+
+// TestFstatatNoFollow_MatchesLstat checks that every os.FileInfo method and
+// the underlying stat agree with os.Lstat for each kind of entry.
+func TestFstatatNoFollow_MatchesLstat(t *testing.T) {
+	root := t.TempDir()
+	mtime := time.Unix(1_700_000_000, 123_456_789)
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), []byte("hello"), 0o640))
+	require.NoError(t, os.Chtimes(filepath.Join(root, "file"), mtime, mtime))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "special"), nil, 0o755))
+	require.NoError(t, os.Chmod(filepath.Join(root, "special"), 0o755|os.ModeSetuid|os.ModeSetgid|os.ModeSticky))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o750))
+	require.NoError(t, os.Chtimes(filepath.Join(root, "dir"), mtime, mtime))
+	require.NoError(t, os.Symlink("file", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(root, "dangling")))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(root, "fifo"), 0o600))
+
+	fd, err := os.Open(root)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, fd.Close())
+	}()
+	dirfd := int(fd.Fd())
+
+	var nameBuf []byte
+	for _, name := range []string{"file", "special", "dir", "link", "dangling", "fifo"} {
+		t.Run(name, func(t *testing.T) {
+			want, err := os.Lstat(filepath.Join(root, name))
+			require.NoError(t, err)
+			var got os.FileInfo
+			got, nameBuf, err = fstatatNoFollow(dirfd, name, nameBuf)
+			require.NoError(t, err)
+
+			assert.Equal(t, want.Name(), got.Name())
+			assert.Equal(t, want.Size(), got.Size())
+			assert.Equal(t, want.Mode(), got.Mode())
+			assert.Equal(t, want.IsDir(), got.IsDir())
+			assert.True(t, want.ModTime().Equal(got.ModTime()), "want modtime %v, got %v", want.ModTime(), got.ModTime())
+			assert.Equal(t, want.Sys().(*syscall.Stat_t), got.Sys().(*syscall.Stat_t))
+		})
+	}
+}
+
+func TestFstatatNoFollow_OneAllocPerEntry(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), []byte("hello"), 0o600))
+	fd, err := os.Open(root)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, fd.Close())
+	}()
+	dirfd := int(fd.Fd())
+
+	nameBuf := make([]byte, 0, 16)
+	allocs := testing.AllocsPerRun(100, func() {
+		_, nameBuf, err = fstatatNoFollow(dirfd, "file", nameBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Equal(t, float64(1), allocs, "the FileInfo is the only allocation")
+}
+
+var (
+	fstatatSink      os.FileInfo
+	fstatatTotalSink int64
+)
+
+func BenchmarkFstatatNoFollow(b *testing.B) {
+	root := b.TempDir()
+	require.NoError(b, os.WriteFile(filepath.Join(root, "Some Show Name - S01E01 - Episode Title WEBDL-1080p.mkv"), []byte("hello"), 0o600))
+	fd, err := os.Open(root)
+	require.NoError(b, err)
+	defer func() {
+		require.NoError(b, fd.Close())
+	}()
+	dirfd := int(fd.Fd())
+	name := "Some Show Name - S01E01 - Episode Title WEBDL-1080p.mkv"
+
+	// Read the fields the listing reads (Object.setMetadataNoLock) so
+	// deriving them lazily is not rewarded for skipping them.
+	var total int64
+	nameBuf := make([]byte, 0, 128)
+	b.ReportAllocs()
+	for b.Loop() {
+		fi, next, err := fstatatNoFollow(dirfd, name, nameBuf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		nameBuf = next
+		total += int64(readIdentity(fi)) + fi.Size() + readTime(mTime, fi).UnixNano() + int64(fi.Mode()) + int64(readDevice(fi, true))
+		if fi.IsDir() {
+			total++
+		}
+		fstatatSink = fi
+	}
+	fstatatTotalSink = total
+}

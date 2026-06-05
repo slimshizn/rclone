@@ -20,20 +20,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// fstatatFileInfo is an os.FileInfo backed by one stat result. It derives
+// Size, Mode and ModTime from stat on demand so each listed entry allocates
+// only the name header and the stat itself.
 type fstatatFileInfo struct {
-	name    string
-	mode    os.FileMode
-	size    int64
-	modTime time.Time
-	stat    syscall.Stat_t
+	name string
+	stat syscall.Stat_t
 }
 
-func (fi *fstatatFileInfo) Name() string       { return fi.name }
-func (fi *fstatatFileInfo) Size() int64        { return fi.size }
-func (fi *fstatatFileInfo) Mode() os.FileMode  { return fi.mode }
-func (fi *fstatatFileInfo) ModTime() time.Time { return fi.modTime }
-func (fi *fstatatFileInfo) IsDir() bool        { return fi.mode.IsDir() }
-func (fi *fstatatFileInfo) Sys() any           { return &fi.stat }
+func (fi *fstatatFileInfo) Name() string { return fi.name }
+func (fi *fstatatFileInfo) Size() int64  { return fi.stat.Size }
+func (fi *fstatatFileInfo) Mode() os.FileMode {
+	return fileModeFromStat(fi.stat.Mode)
+}
+func (fi *fstatatFileInfo) ModTime() time.Time {
+	// int64 casts are no-ops on amd64 but required for other architectures if the build tag is widened.
+	//nolint:unconvert
+	return time.Unix(int64(fi.stat.Mtim.Sec), int64(fi.stat.Mtim.Nsec))
+}
+func (fi *fstatatFileInfo) IsDir() bool { return fi.Mode().IsDir() }
+func (fi *fstatatFileInfo) Sys() any    { return &fi.stat }
 
 func fileModeFromStat(m uint32) os.FileMode {
 	mode := os.FileMode(m & 0o777)
@@ -127,15 +133,9 @@ func fstatatNoFollow(dirfd int, name string, nameBuf []byte) (os.FileInfo, []byt
 		}
 		break
 	}
-	// int64 casts are no-ops on amd64 but required for other architectures if the build tag is widened.
-	//nolint:unconvert
-	modTime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
 	return &fstatatFileInfo{
-		name:    name,
-		mode:    fileModeFromStat(st.Mode),
-		size:    st.Size,
-		modTime: modTime,
-		stat:    syscallStatFromUnix(st),
+		name: name,
+		stat: syscallStatFromUnix(st),
 	}, nameBuf[:0], nil
 }
 

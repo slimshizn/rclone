@@ -25,6 +25,11 @@ import (
 // malicious or buggy server (an object store permits keys containing ".."),
 // and acting on it would let a listing or transfer escape the configured root.
 func RemoteEscapesRoot(remote string) bool {
+	// Cleaning only climbs when a ".." element is present, so skip the join
+	// for the usual remote without one.
+	if !strings.Contains(remote, "..") {
+		return false
+	}
 	const sentinel = "\x00rootsentinel"
 	joined := path.Join(sentinel, remote)
 	return joined != sentinel && !strings.HasPrefix(joined, sentinel+"/")
