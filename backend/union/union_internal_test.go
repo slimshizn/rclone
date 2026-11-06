@@ -14,6 +14,7 @@ import (
 
 	"github.com/rclone/rclone/backend/union/upstream"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
@@ -321,4 +322,124 @@ func TestObjectUpdateWaitsForRefresh(t *testing.T) {
 	}
 	assert.False(t, updatedEarly, "Update replaced the upstream object while Refresh held writebackMu")
 	require.NoError(t, updateErr)
+}
+
+// statStub is an upstream whose Stat returns a fixed error.
+type statStub struct {
+	fs.Fs
+	name string
+	err  error
+}
+
+func (s *statStub) Name() string { return s.name }
+
+func (s *statStub) Stat(ctx context.Context, dir, leaf string) (fs.DirEntry, error) {
+	return nil, s.err
+}
+
+// TestStatErrors checks the error Stat returns when every upstream fails.
+func TestStatErrors(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		upstreams []fs.Fs
+		wantErr   string // "" means want the error to be wantIs only
+		wantIs    []error
+		wantNot   []error
+	}{{
+		name:      "named errors",
+		upstreams: []fs.Fs{&statStub{name: "a", err: os.ErrNotExist}, &statStub{name: "b", err: fs.ErrorObjectNotFound}},
+		wantErr:   "2 errors: a: file does not exist; b: object not found",
+		wantIs:    []error{os.ErrNotExist, fs.ErrorObjectNotFound},
+	}, {
+		name:      "all directories not found",
+		upstreams: []fs.Fs{&statStub{name: "a", err: fs.ErrorDirNotFound}, &statStub{name: "b", err: fmt.Errorf("deeper: %w", fs.ErrorDirNotFound)}},
+		wantErr:   fs.ErrorDirNotFound.Error(),
+		wantIs:    []error{fs.ErrorDirNotFound},
+	}, {
+		name:      "directory not found is dropped",
+		upstreams: []fs.Fs{&statStub{name: "a", err: fs.ErrorDirNotFound}, &statStub{name: "b", err: fs.ErrorObjectNotFound}},
+		wantErr:   "1 error: b: object not found",
+		wantIs:    []error{fs.ErrorObjectNotFound},
+		wantNot:   []error{fs.ErrorDirNotFound},
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			f := &Fs{}
+			for _, u := range test.upstreams {
+				f.upstreams = append(f.upstreams, &upstream.Fs{Fs: u})
+			}
+			entry, err := f.Stat(context.Background(), "dir", "leaf")
+			require.Error(t, err)
+			assert.Nil(t, entry)
+			assert.EqualError(t, err, test.wantErr)
+			for _, want := range test.wantIs {
+				assert.ErrorIs(t, err, want)
+			}
+			for _, not := range test.wantNot {
+				assert.NotErrorIs(t, err, not)
+			}
+		})
+	}
+}
+
+// statUnion makes a union of local upstreams and returns it with the upstreams.
+func statUnion(tb testing.TB, n int) (*Fs, []string) {
+	var dirs []string
+	for range n {
+		dirs = append(dirs, tb.TempDir())
+	}
+	opt := configmap.Simple{"upstreams": fs.SpaceSepList(dirs).String()}
+	fsString := ":union," + opt.String() + ":"
+	f, err := fs.NewFs(context.Background(), fsString)
+	require.NoError(tb, err)
+	return f.(*Fs), dirs
+}
+
+// TestStatDiscardsUpstreamErrors checks that a Stat which finds the entry in
+// one upstream succeeds however the others fail, and that one which finds it
+// nowhere reports every upstream's error under its own name.
+func TestStatDiscardsUpstreamErrors(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	f, dirs := statUnion(t, 3)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs[2], "file.txt"), []byte("content"), 0o666))
+
+	entry, err := f.Stat(ctx, "", "file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "file.txt", entry.Remote())
+
+	_, err = f.Stat(ctx, "", "missing.txt")
+	require.Error(t, err)
+	var want Errors
+	for _, u := range f.upstreams {
+		_, upstreamErr := u.Fs.(fs.Stater).Stat(ctx, "", "missing.txt")
+		require.Error(t, upstreamErr)
+		want = append(want, fmt.Errorf("%s: %w", u.Name(), upstreamErr))
+	}
+	assert.EqualError(t, err, want.Error())
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+var statSink fs.DirEntry
+
+// BenchmarkStatOneUpstreamHasEntry is a Stat which finds the entry in one
+// upstream while the other two fail.
+func BenchmarkStatOneUpstreamHasEntry(b *testing.B) {
+	ctx := context.Background()
+	f, dirs := statUnion(b, 3)
+	require.NoError(b, os.WriteFile(filepath.Join(dirs[2], "file.txt"), []byte("content"), 0o666))
+	// Replace two upstreams with ones whose Stat fails at once so the
+	// benchmark measures the union's handling of the failure, not the local
+	// backend's.
+	f.upstreams[0] = &upstream.Fs{Fs: &statStub{name: "a", err: fs.ErrorObjectNotFound}}
+	f.upstreams[1] = &upstream.Fs{Fs: &statStub{name: "b", err: fs.ErrorObjectNotFound}}
+	b.ReportAllocs()
+	for b.Loop() {
+		entry, err := f.Stat(ctx, "", "file.txt")
+		if err != nil {
+			b.Fatal(err)
+		}
+		statSink = entry
+	}
 }

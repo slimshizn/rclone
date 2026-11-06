@@ -808,21 +808,27 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 
 // Stat returns the DirEntry for the given name
 //
-// It should return fs.ErrorNotImplemented if it can't return a DirEntry
+// It returns an error wrapping fs.ErrorNotImplemented, and nothing that reads
+// as a miss, when any upstream can't say whether it holds the entry, as the
+// answer then may differ from the entry List returns.
 func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (fs.DirEntry, error) {
+	staters := make([]fs.Stater, len(f.upstreams))
+	for i, u := range f.upstreams {
+		stater, ok := u.Fs.(fs.Stater)
+		if !ok {
+			return nil, fmt.Errorf("%q: upstream %s can't look up %q by name: %w", dir, u.Name(), leaf, fs.ErrorNotImplemented)
+		}
+		staters[i] = stater
+	}
 	entriesList := make([][]upstream.Entry, len(f.upstreams))
 	errs := Errors(make([]error, len(f.upstreams)))
 
 	multithread(len(f.upstreams), func(i int) {
 		u := f.upstreams[i]
-		stater, ok := u.Fs.(fs.Stater)
-		if !ok {
-			errs[i] = fs.ErrorNotImplemented
-			return
-		}
-		entry, err := stater.Stat(ctx, dir, leaf)
+		entry, err := staters[i].Stat(ctx, dir, leaf)
 		if err != nil {
-			errs[i] = fmt.Errorf("%s: %w", u.Name(), err)
+			// Named after the upstream only if every upstream fails
+			errs[i] = err
 			return
 		}
 		uEntries := make([]upstream.Entry, 1)
@@ -830,13 +836,28 @@ func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (fs.DirEntry, er
 		entriesList[i] = uEntries
 	})
 
+	// An upstream that failed with more than a miss may hold an entry that
+	// the listing shows, so only the error that says so is returned.
+	unsure := false
+	for i, err := range errs {
+		if err != nil && !fs.IsDefiniteMiss(err) {
+			unsure = true
+			fs.Debugf(f, "Stat of %q in %q is unsure: %s: %v", leaf, dir, f.upstreams[i].Name(), err)
+		}
+	}
+	if unsure {
+		return nil, fmt.Errorf("%q: an upstream can't say whether it holds %q: %w", dir, leaf, fs.ErrorNotImplemented)
+	}
+
 	if len(errs) == len(errs.FilterNil()) {
-		errs = errs.Map(func(e error) error {
-			if errors.Is(e, fs.ErrorDirNotFound) {
-				return nil
+		for i, err := range errs {
+			if errors.Is(err, fs.ErrorDirNotFound) {
+				errs[i] = nil
+				continue
 			}
-			return e
-		})
+			errs[i] = fmt.Errorf("%s: %w", f.upstreams[i].Name(), err)
+		}
+		errs = errs.FilterNil()
 		if len(errs) == 0 {
 			return nil, fs.ErrorDirNotFound
 		}
@@ -911,22 +932,31 @@ func (f *Fs) searchEntries(entries ...upstream.Entry) (upstream.Entry, error) {
 }
 
 func (f *Fs) mergeDirEntries(entriesList [][]upstream.Entry) (fs.DirEntries, error) {
-	entryMap := make(map[string][]upstream.Entry)
+	total := 0
+	for _, en := range entriesList {
+		total += len(en)
+	}
+	caseInsensitive := f.Features().CaseInsensitive
+	entryMap := make(map[string][]upstream.Entry, total)
 	for _, en := range entriesList {
 		if en == nil {
 			continue
 		}
 		for _, entry := range en {
 			remote := entry.Remote()
-			if f.Features().CaseInsensitive {
+			if caseInsensitive {
 				remote = strings.ToLower(remote)
 			}
-			entryMap[remote] = append(entryMap[remote], entry)
+			if candidates, found := entryMap[remote]; found {
+				entryMap[remote] = append(candidates, entry)
+				continue
+			}
+			entryMap[remote] = []upstream.Entry{entry}
 		}
 	}
-	var entries fs.DirEntries
-	for entryPath := range entryMap {
-		e, err := f.wrapEntries(entryMap[entryPath]...)
+	entries := make(fs.DirEntries, 0, len(entryMap))
+	for _, candidates := range entryMap {
+		e, err := f.wrapEntries(candidates...)
 		if err != nil {
 			return nil, err
 		}

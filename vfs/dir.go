@@ -2,10 +2,11 @@ package vfs
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/lib/join"
 	"github.com/rclone/rclone/lib/sanitize"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"golang.org/x/text/unicode/norm"
@@ -100,6 +102,7 @@ func (d *Dir) cacheCleanup() {
 	when := time.Now()
 
 	d.mu.Lock()
+	// Check if the directory has been read since the last cleanup
 	_, stale := d._age(when)
 	d.mu.Unlock()
 
@@ -295,10 +298,10 @@ func (d *Dir) invalidateDir(absPath string) {
 // changeNotify invalidates the directory cache for the relativePath
 // passed in.
 //
-// if entryType is a directory it invalidates the parent of the directory too.
+// if entryType is a directory, it invalidates the parent of the directory too.
 func (d *Dir) changeNotify(relativePath string, entryType fs.EntryType) {
 	d.mu.RLock()
-	absPath := path.Join(d.path, relativePath)
+	absPath := join.PathJoin(d.path, relativePath)
 	d.mu.RUnlock()
 
 	defer log.Trace(d.path, "relativePath=%q, absPath=%q, type=%v", relativePath, absPath,
@@ -324,7 +327,7 @@ func (d *Dir) changeNotify(relativePath string, entryType fs.EntryType) {
 func (d *Dir) ForgetPath(relativePath string, entryType fs.EntryType) {
 	defer log.Trace(d.path, "relativePath=%q, type=%v", relativePath, entryType)("")
 	d.mu.RLock()
-	absPath := path.Join(d.path, relativePath)
+	absPath := join.PathJoin(d.path, relativePath)
 	d.mu.RUnlock()
 	if absPath != "" {
 		d.invalidateDir(vfscommon.FindParent(absPath))
@@ -403,7 +406,7 @@ func (d *Dir) renameTree(dirPath string) {
 	for leaf, node := range d.items {
 		switch x := node.(type) {
 		case *Dir:
-			x.renameTree(path.Join(dirPath, leaf))
+			x.renameTree(join.PathJoin(dirPath, leaf))
 		case *File:
 			x.renameDir(dirPath)
 		default:
@@ -499,7 +502,7 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 		return
 	}
 	if isDir {
-		remote := path.Join(dPath, leaf)
+		remote := join.PathJoin(dPath, leaf)
 		entry := fs.NewDir(remote, time.Now())
 		node = newDir(d.vfs, d.f, d, entry)
 	} else {
@@ -583,13 +586,18 @@ func (d *Dir) _readDir() error {
 		ci := fs.GetConfig(vfsCtx)
 
 		// sort entries such that NFD comes before NFC of same name
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i] != entries[j] && fs.DirEntryType(entries[i]) == fs.DirEntryType(entries[j]) && norm.NFC.String(entries[i].Remote()) == norm.NFC.String(entries[j].Remote()) {
-				if norm.NFD.IsNormalString(entries[i].Remote()) && !norm.NFD.IsNormalString(entries[j].Remote()) {
-					return true
+		slices.SortFunc(entries, func(entryA, entryB fs.DirEntry) int {
+			if entryA != entryB && fs.DirEntryType(entryA) == fs.DirEntryType(entryB) {
+				if norm.NFC.String(entryA.Remote()) == norm.NFC.String(entryB.Remote()) {
+					if norm.NFD.IsNormalString(entryA.Remote()) && !norm.NFD.IsNormalString(entryB.Remote()) {
+						return 1
+					}
+					if !norm.NFD.IsNormalString(entryA.Remote()) && norm.NFD.IsNormalString(entryB.Remote()) {
+						return -1
+					}
 				}
 			}
-			return entries.Less(i, j)
+			return fs.CompareDirEntries(entryA, entryB)
 		})
 
 		// detect dupes, remove them from the list and log an error
@@ -936,19 +944,28 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 //
 // returns false if not found.
 func (d *Dir) _stat(leaf string) bool {
+	ok, _ := d._statMiss(leaf)
+	return ok
+}
+
+// _statMiss stats a single item in the directory via the stat-er interface
+//
+// returns false if not found. missing is true only if the backend's Stat
+// proved that leaf does not exist, see fs.IsDefiniteMiss.
+func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 	when := time.Now()
 
 	// Quick staleness check
 	d.mu.RLock()
 	if _, stale := d._age(when); !stale {
 		d.mu.RUnlock()
-		return true
+		return true, false
 	}
 
 	stater, ok := d.f.(fs.Stater)
 	if !ok {
 		d.mu.RUnlock()
-		return false
+		return false, false
 	}
 
 	// Use statRead to cache the stat time and avoid doing it again
@@ -958,7 +975,7 @@ func (d *Dir) _stat(leaf string) bool {
 		stale := age > time.Duration(d.vfs.Opt.DirCacheTime)
 		if !stale {
 			d.mu.RUnlock()
-			return true
+			return true, false
 		}
 	}
 
@@ -973,14 +990,14 @@ func (d *Dir) _stat(leaf string) bool {
 	if err != nil {
 		switch {
 		case errors.Is(err, ENOENT) || errors.Is(err, os.ErrNotExist):
-			return false
+			return false, fs.IsDefiniteMiss(err)
 		case errors.Is(err, fs.ErrorObjectNotFound):
-			return false
+			return false, fs.IsDefiniteMiss(err)
 		case errors.Is(err, fs.ErrorNotImplemented):
-			return false
+			return false, fs.IsDefiniteMiss(err)
 		default:
 			fs.Errorf(dirPath, "stat error: %q: %v", leaf, err)
-			return false
+			return false, fs.IsDefiniteMiss(err)
 		}
 	}
 
@@ -988,25 +1005,25 @@ func (d *Dir) _stat(leaf string) bool {
 	excluded, err := fi.DirContainsExcludeFile(vfsCtx, d.f, dirPath)
 	if err != nil {
 		fs.Errorf(dirPath, "stat filter error: %q: %v", leaf, err)
-		return false
+		return false, false
 	}
 	if excluded {
-		return false
+		return false, false
 	}
 
 	switch item := entry.(type) {
 	case fs.Object:
 		if !fi.IncludeObject(vfsCtx, item) {
-			return false
+			return false, false
 		}
 	case fs.Directory:
 		include, err := fi.IncludeDirectory(vfsCtx, d.f)(item.Remote())
 		if err != nil {
 			fs.Errorf(dirPath, "stat filter error: %q: %v", leaf, err)
-			return false
+			return false, false
 		}
 		if !include {
-			return false
+			return false, false
 		}
 	}
 
@@ -1018,7 +1035,7 @@ func (d *Dir) _stat(leaf string) bool {
 
 	// Double-check staleness to prevent duplicate work
 	if _, stale := d._age(when); !stale {
-		return true
+		return true, false
 	}
 
 	entryName := path.Base(entry.Remote())
@@ -1033,14 +1050,14 @@ func (d *Dir) _stat(leaf string) bool {
 			age := when.Sub(statTime)
 			stale := age > time.Duration(vfsOptDirCacheTime)
 			if !stale {
-				return true
+				return true, false
 			}
 		}
 	}
 
 	if err = d._processEntry(entry, nil, nil, when); err != nil {
 		fs.Errorf(dirPath, "processing entry: %q: %v", entryName, err)
-		return false
+		return false, false
 	}
 
 	// Update the stat time only if the entry has been added
@@ -1048,7 +1065,7 @@ func (d *Dir) _stat(leaf string) bool {
 		d.statRead[entryName] = when
 	}
 
-	return true
+	return true, false
 }
 
 // stat a single item in the directory
@@ -1057,13 +1074,35 @@ func (d *Dir) _stat(leaf string) bool {
 // returns a custom error if directory on a case-insensitive file system
 // contains files with names that differ only by case.
 func (d *Dir) stat(leaf string) (Node, error) {
-	ok := d._stat(leaf)
+	ci := fs.GetConfig(d.vfs.ctx)
+	normUnicode := !ci.NoUnicodeNormalization
+	normCase := ci.IgnoreCaseSync || d.vfs.Opt.CaseInsensitive
+
+	ok, missing := d._statMiss(leaf)
 
 	if !ok {
-		// Fallback to full directory read
-		err := d._readDir()
-		if err != nil {
-			return nil, err
+		// A definite not-found from Stat means the listing could only find
+		// leaf under another name. That happens when names are normalized,
+		// matched case-insensitively or renamed by --vfs-links. A leaf already
+		// in d.items is left to the listing so that a stale node is dropped.
+		//
+		// Skipping the listing has two costs. A proven miss returns ENOENT
+		// even if listing the directory would have failed. The directory is
+		// not refreshed either, so later lookups in it Stat each name instead
+		// of sharing one listing.
+		skipList := false
+		if missing && !normUnicode && !normCase && !d.vfs.Opt.Links {
+			d.mu.RLock()
+			_, cached := d.items[leaf]
+			d.mu.RUnlock()
+			skipList = !cached
+		}
+		if !skipList {
+			// Fallback to full directory read
+			err := d._readDir()
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1084,9 +1123,6 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		}
 	}
 
-	ci := fs.GetConfig(d.vfs.ctx)
-	normUnicode := !ci.NoUnicodeNormalization
-	normCase := ci.IgnoreCaseSync || d.vfs.Opt.CaseInsensitive
 	if !ok && (normUnicode || normCase) {
 		leafNormalized := operations.ToNormal(leaf, normUnicode, normCase) // this handles both case and unicode normalization
 		d.mu.Lock()
@@ -1214,7 +1250,7 @@ func (d *Dir) ReadDirAll() (items Nodes, err error) {
 }
 
 // accessModeMask masks off the read modes from the flags
-const accessModeMask = (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+const accessModeMask = os.O_RDONLY | os.O_WRONLY | os.O_RDWR
 
 // Open the directory according to the flags provided
 func (d *Dir) Open(flags int) (fd Handle, err error) {
@@ -1286,7 +1322,7 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	if err := d.checkName(name); err != nil {
 		return nil, err
 	}
-	path := path.Join(d.path, name)
+	path := join.PathJoin(d.path, name)
 	node, err := d.stat(name)
 	switch {
 	case errors.Is(err, ENOENT):
@@ -1427,8 +1463,8 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	if err := destDir.checkName(newName); err != nil {
 		return err
 	}
-	oldPath := path.Join(d.path, oldName)
-	newPath := path.Join(destDir.path, newName)
+	oldPath := join.PathJoin(d.path, oldName)
+	newPath := join.PathJoin(destDir.path, newName)
 	// fs.Debugf(oldPath, "Dir.Rename to %q", newPath)
 	oldNode, err := d.stat(oldName)
 	if err != nil {

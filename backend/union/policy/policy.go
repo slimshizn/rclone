@@ -100,9 +100,21 @@ func clean(absPath string) string {
 	return cleanPath
 }
 
+// findEntry returns the entry of f at remote, or nil if there is none.
+//
+// It skips listing the parent directory when f's Stat proves the name absent,
+// and lists it for every other answer, so the entry returned is always a
+// listed one.
 func findEntry(ctx context.Context, f fs.Fs, remote string) fs.DirEntry {
 	remote = clean(remote)
 	dir := parentDir(remote)
+	if remote != dir && !f.Features().CaseInsensitive {
+		if stater, ok := f.(fs.Stater); ok {
+			if _, err := stater.Stat(ctx, dir, path.Base(remote)); err != nil && fs.IsDefiniteMiss(err) {
+				return nil
+			}
+		}
+	}
 	entries, err := f.List(ctx, dir)
 	if remote == dir {
 		if err != nil {

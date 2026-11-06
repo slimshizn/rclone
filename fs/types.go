@@ -96,7 +96,7 @@ type Object interface {
 	// return an error or update the object properly (rather than e.g. calling panic).
 	Update(ctx context.Context, in io.Reader, src ObjectInfo, options ...OpenOption) error
 
-	// Removes this object
+	// Remove this object
 	Remove(ctx context.Context) error
 }
 
@@ -224,7 +224,11 @@ type ObjectRefresher interface {
 type Stater interface {
 	// Stat returns the DirEntry for the given leaf
 	//
-	// It should return fs.ErrorNotImplemented if it can't return a DirEntry
+	// It returns an entry only when a listing of dir would return that
+	// entry and no other with the same name, and an error for which
+	// IsDefiniteMiss is true only when such a listing would not return the
+	// name. It should return an error wrapping fs.ErrorNotImplemented if it
+	// can't be sure.
 	Stat(ctx context.Context, dir string, leaf string) (DirEntry, error)
 }
 

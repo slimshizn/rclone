@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"time"
 )
 
@@ -71,6 +72,34 @@ func (e *FileTooSmallError) Error() string {
 // Unwrap returns ErrorFileTooSmall so errors.Is works.
 func (e *FileTooSmallError) Unwrap() error {
 	return ErrorFileTooSmall
+}
+
+// IsDefiniteMiss returns true if every leaf of the error tree is a
+// not-found error.
+//
+// It walks wrapped errors and errors.Join style multi-errors, so a single
+// other error, such as ErrorNotImplemented, makes the miss uncertain. The
+// leaves that count are ErrorObjectNotFound, ErrorDirNotFound and
+// os.ErrNotExist.
+func IsDefiniteMiss(err error) bool {
+	switch x := err.(type) {
+	case interface{ Unwrap() []error }:
+		if errs := x.Unwrap(); len(errs) > 0 {
+			for _, e := range errs {
+				if !IsDefiniteMiss(e) {
+					return false
+				}
+			}
+			return true
+		}
+	case interface{ Unwrap() error }:
+		if inner := x.Unwrap(); inner != nil {
+			return IsDefiniteMiss(inner)
+		}
+	}
+	return errors.Is(err, ErrorObjectNotFound) ||
+		errors.Is(err, ErrorDirNotFound) ||
+		errors.Is(err, os.ErrNotExist)
 }
 
 // CheckClose is a utility function used to check the return from
