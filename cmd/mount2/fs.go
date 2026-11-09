@@ -6,9 +6,11 @@ package mount2
 
 import (
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	fusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
@@ -24,6 +26,10 @@ type FS struct {
 	f    fs.Fs
 	opt  *mountlib.Options
 	root *Node
+	gen  atomic.Uint64
+	// dirCache is true when directory listings may use the kernel
+	// directory cache. mount() sets it before the server starts serving.
+	dirCache bool
 }
 
 // NewFS creates a pathfs.FileSystem from the fs.Fs passed in
@@ -63,6 +69,86 @@ func (f *FS) Root() (node *Node, err error) {
 	}
 	f.root = newNode(f, root)
 	return f.root, nil
+}
+
+func (f *FS) nodeFor(vfsNode vfs.Node) *Node {
+	node, _ := vfsNode.Aux(f).(*Node)
+	return node
+}
+
+// pruneCandidates converts VFS victims into this mount's inodes.
+func (f *FS) pruneCandidates(victims []vfs.Node) []*fusefs.Inode {
+	if len(victims) == 0 || f.root == nil {
+		return nil
+	}
+	rootInode := f.root.EmbeddedInode()
+	if rootInode == nil {
+		return nil
+	}
+
+	seen := make(map[*fusefs.Inode]struct{}, len(victims))
+	inodes := make([]*fusefs.Inode, 0, len(victims))
+	for _, victim := range victims {
+		node := f.nodeFor(victim)
+		if node == nil {
+			continue
+		}
+		inode := node.EmbeddedInode()
+		if inode == nil {
+			continue
+		}
+		// ForgetAll provides children only; keep pointer identity as the root
+		// guard because StableAttr.Ino is not the FUSE root nodeId.
+		if inode == rootInode {
+			continue
+		}
+		if _, parent := inode.Parent(); parent == nil {
+			continue // never entered this bridge's tree, so it has no nodeId
+		}
+		if _, ok := seen[inode]; ok {
+			continue
+		}
+		seen[inode] = struct{}{}
+		inodes = append(inodes, inode)
+	}
+	return inodes
+}
+
+// PruneInodes converts VFS victims into go-fuse inodes and issues a
+// best-effort prune notification for defensively valid non-root nodes.
+func (f *FS) PruneInodes(victims []vfs.Node) {
+	inodes := f.pruneCandidates(victims)
+	if len(inodes) == 0 {
+		return
+	}
+
+	if errno := f.root.EmbeddedInode().NotifyPrune(inodes); errno != 0 && errno != syscall.ENOSYS {
+		fs.Debugf(f.f, "NotifyPrune: %d victims, errno=%v", len(inodes), errno)
+	}
+}
+
+// InvalidateContent converts a VFS file to its mount2 inode and issues a
+// best-effort whole-content invalidation for cached symlink targets.
+func (f *FS) InvalidateContent(file *vfs.File) {
+	if file == nil || f.root == nil {
+		return
+	}
+	node := f.nodeFor(file)
+	if node == nil {
+		return
+	}
+	inode := node.EmbeddedInode()
+	if inode == nil {
+		return
+	}
+	if _, parent := inode.Parent(); parent == nil {
+		return // never entered this bridge's tree, so it has no nodeId
+	}
+
+	// Kernel len <= 0 means invalidate to EOF, so (0, 0) is whole-content invalidation.
+	if errno := inode.NotifyContent(0, 0); errno != 0 && errno != syscall.ENOSYS {
+		fs.Debugf(f.f, "NotifyContent: %q, errno=%v", file.Path(), errno)
+	}
 }
 
 // SetDebug if called, provide debug output through the log package.
@@ -161,3 +247,6 @@ func translateError(err error) syscall.Errno {
 	fs.Errorf(nil, "IO error: %v", err)
 	return syscall.EIO
 }
+
+var _ vfs.ContentInvalidator = (*FS)(nil)
+var _ vfs.Pruner = (*FS)(nil)

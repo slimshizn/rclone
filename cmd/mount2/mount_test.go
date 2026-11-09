@@ -35,11 +35,616 @@ func TestMount(t *testing.T) {
 	vfstest.RunTests(t, false, vfscommon.CacheModeOff, true, mount)
 }
 
+type countingStatFs struct {
+	fs.Fs
+
+	mu    sync.Mutex
+	stats map[string]int
+}
+
+func (f *countingStatFs) Stat(ctx context.Context, dir string, leaf string) (fs.DirEntry, error) {
+	remote := leaf
+	if dir != "" {
+		remote = dir + "/" + leaf
+	}
+
+	f.mu.Lock()
+	if f.stats == nil {
+		f.stats = make(map[string]int)
+	}
+	f.stats[remote]++
+	f.mu.Unlock()
+
+	if stater, ok := f.Fs.(fs.Stater); ok {
+		return stater.Stat(ctx, dir, leaf)
+	}
+	return f.NewObject(ctx, remote)
+}
+
+func (f *countingStatFs) statCount(remote string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stats[remote]
+}
+
+// requireNotifyPrune skips the test unless the kernel advertises NotifyPrune
+// and a real prune notification is accepted. Any error other than ENOSYS fails.
+func requireNotifyPrune(t *testing.T) {
+	t.Helper()
+
+	opts := &fusefs.Options{}
+	root := &fusefs.Inode{}
+	rawFS := fusefs.NewNodeFS(root, opts)
+	server, err := fuse.NewServer(rawFS, t.TempDir(), &opts.MountOptions)
+	require.NoError(t, err)
+	mounted := true
+	t.Cleanup(func() {
+		if mounted {
+			require.NoError(t, server.Unmount())
+		}
+	})
+	go server.Serve()
+	require.NoError(t, server.WaitMount())
+
+	prune, _ := notifySupport(server.KernelSettings(), false)
+	var errno syscall.Errno
+	if prune {
+		errno = root.NotifyPrune([]*fusefs.Inode{root})
+	}
+	require.NoError(t, server.Unmount())
+	mounted = false
+	if !prune {
+		t.Skip("NotifyPrune not supported by kernel")
+	}
+	if errno == syscall.ENOSYS {
+		t.Skip("NotifyPrune not implemented by kernel or server")
+	}
+	require.Zero(t, errno, "NotifyPrune probe")
+}
+
+func TestMount2NotifyPruneForget(t *testing.T) {
+	requireNotifyPrune(t)
+
+	ctx := context.Background()
+
+	baseFs, err := mockfs.NewFs(ctx, "mockfs", "root", nil)
+	require.NoError(t, err)
+	base := baseFs.(*mockfs.Fs)
+	base.AddObject(mockobject.New("file1").WithContent([]byte("file1 contents"), mockobject.SeekModeRegular))
+
+	countingFs := &countingStatFs{Fs: base}
+	mountPoint := t.TempDir()
+
+	mountOpt := mountlib.Opt
+	mountOpt.AttrTimeout = fs.Duration(time.Minute)
+
+	vfsOpt := vfscommon.Opt
+	vfsOpt.DirCacheTime = fs.Duration(100 * time.Millisecond)
+
+	mnt := mountlib.NewMountPoint(mount, mountPoint, countingFs, &mountOpt, &vfsOpt)
+	mounted := false
+	t.Cleanup(func() {
+		if mounted {
+			require.NoError(t, mnt.Unmount())
+		}
+	})
+
+	_, err = mnt.Mount()
+	require.NoError(t, err)
+	mounted = true
+
+	root, err := mnt.VFS.Root()
+	require.NoError(t, err)
+
+	filePath := filepath.Join(mountPoint, "file1")
+	_, err = os.Stat(filePath)
+	require.NoError(t, err)
+
+	before := countingFs.statCount("file1")
+	require.Positive(t, before)
+
+	root.ForgetAll()
+
+	_, err = os.Stat(filePath)
+	require.NoError(t, err)
+
+	require.Greater(t, countingFs.statCount("file1"), before)
+}
+
+func TestMount2NotifyPruneSharedVFS(t *testing.T) {
+	requireNotifyPrune(t)
+
+	ctx := context.Background()
+
+	baseFs, err := mockfs.NewFs(ctx, "mockfs", "root", nil)
+	require.NoError(t, err)
+	base := baseFs.(*mockfs.Fs)
+	base.AddObject(mockobject.New("fileA").WithContent([]byte("fileA contents"), mockobject.SeekModeRegular))
+	base.AddObject(mockobject.New("fileB").WithContent([]byte("fileB contents"), mockobject.SeekModeRegular))
+
+	countingFs := &countingStatFs{Fs: base}
+	mountPointA := t.TempDir()
+	mountPointB := t.TempDir()
+
+	mountOpt := mountlib.Opt
+	mountOpt.AttrTimeout = fs.Duration(time.Minute)
+
+	vfsOpt := vfscommon.Opt
+	vfsOpt.DirCacheTime = fs.Duration(100 * time.Millisecond)
+
+	mntA := mountlib.NewMountPoint(mount, mountPointA, countingFs, &mountOpt, &vfsOpt)
+	mntB := mountlib.NewMountPoint(mount, mountPointB, countingFs, &mountOpt, &vfsOpt)
+	mountedA := false
+	mountedB := false
+	t.Cleanup(func() {
+		if mountedB {
+			require.NoError(t, mntB.Unmount())
+		}
+		if mountedA {
+			require.NoError(t, mntA.Unmount())
+		}
+	})
+
+	_, err = mntA.Mount()
+	require.NoError(t, err)
+	mountedA = true
+	_, err = mntB.Mount()
+	require.NoError(t, err)
+	mountedB = true
+	require.Same(t, mntA.VFS, mntB.VFS)
+
+	root, err := mntA.VFS.Root()
+	require.NoError(t, err)
+
+	filePathA := filepath.Join(mountPointA, "fileA")
+	_, err = os.Stat(filePathA)
+	require.NoError(t, err)
+	filePathB := filepath.Join(mountPointB, "fileB")
+	_, err = os.Stat(filePathB)
+	require.NoError(t, err)
+
+	beforeA := countingFs.statCount("fileA")
+	require.Positive(t, beforeA)
+	beforeB := countingFs.statCount("fileB")
+	require.Positive(t, beforeB)
+
+	root.ForgetAll()
+
+	_, err = os.Stat(filePathA)
+	require.NoError(t, err)
+	_, err = os.Stat(filePathB)
+	require.NoError(t, err)
+
+	require.Greater(t, countingFs.statCount("fileA"), beforeA)
+	require.Greater(t, countingFs.statCount("fileB"), beforeB)
+}
+
+var _ fs.Stater = (*countingStatFs)(nil)
+
+type mount2NodeFixture struct {
+	ctx       context.Context
+	fsys      *FS
+	root      *Node
+	vfs       *vfs.VFS
+	dir       *vfs.Dir
+	node      map[string]*Node
+	rawFS     fuse.RawFileSystem
+	callbacks *recordingServerCallbacks
+}
+
+// inodeNotifyCall is one InodeNotify call recorded by recordingServerCallbacks.
+type inodeNotifyCall struct {
+	node   uint64
+	off    int64
+	length int64
+}
+
+// recordingServerCallbacks records InodeNotify calls and answers them with
+// inodeStatus, which is fuse.OK until a test sets it.
+type recordingServerCallbacks struct {
+	mu          sync.Mutex
+	inodeCalls  []inodeNotifyCall
+	inodeStatus fuse.Status
+}
+
+var _ fusefs.ServerCallbacks = (*recordingServerCallbacks)(nil)
+
+func (*recordingServerCallbacks) DeleteNotify(uint64, uint64, string) fuse.Status {
+	return fuse.OK
+}
+
+func (*recordingServerCallbacks) EntryNotify(uint64, string) fuse.Status {
+	return fuse.OK
+}
+
+func (c *recordingServerCallbacks) InodeNotify(node uint64, off, length int64) fuse.Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inodeCalls = append(c.inodeCalls, inodeNotifyCall{node: node, off: off, length: length})
+	return c.inodeStatus
+}
+
+func (*recordingServerCallbacks) InodeRetrieveCache(uint64, int64, []byte) (int, fuse.Status) {
+	return 0, fuse.OK
+}
+
+func (*recordingServerCallbacks) InodeNotifyStoreCache(uint64, int64, []byte) fuse.Status {
+	return fuse.OK
+}
+
+func (c *recordingServerCallbacks) inodeCallCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.inodeCalls)
+}
+
+func (c *recordingServerCallbacks) recordedInodeCalls() []inodeNotifyCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]inodeNotifyCall(nil), c.inodeCalls...)
+}
+
+func (c *recordingServerCallbacks) setInodeStatus(status fuse.Status) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inodeStatus = status
+}
+
+func newMount2NodeFixture(t *testing.T, names ...string) *mount2NodeFixture {
+	t.Helper()
+	ctx := context.Background()
+
+	baseFs, err := mockfs.NewFs(ctx, "mockfs", "root", nil)
+	require.NoError(t, err)
+	base := baseFs.(*mockfs.Fs)
+	for _, name := range names {
+		base.AddObject(mockobject.New(name).WithContent([]byte(name), mockobject.SeekModeRegular))
+	}
+	return newMount2NodeFixtureFs(t, base, names...)
+}
+
+// newMount2NodeFixtureFs is newMount2NodeFixture over base, which must
+// already hold the objects called names.
+func newMount2NodeFixtureFs(t *testing.T, base fs.Fs, names ...string) *mount2NodeFixture {
+	t.Helper()
+	ctx := context.Background()
+
+	vfsOpt := vfscommon.Opt
+	VFS := vfs.New(ctx, base, &vfsOpt)
+	t.Cleanup(VFS.Shutdown)
+
+	mountOpt := mountlib.Opt
+	fsys := NewFS(VFS, &mountOpt)
+	rootDir, err := VFS.Root()
+	require.NoError(t, err)
+	root := newNode(fsys, rootDir)
+	fsys.root = root
+	callbacks := &recordingServerCallbacks{}
+	rawFS := fusefs.NewNodeFS(root, &fusefs.Options{
+		ServerCallbacks: callbacks,
+		RootStableAttr:  &fusefs.StableAttr{Ino: rootDir.Inode()},
+	})
+
+	fixture := &mount2NodeFixture{
+		ctx:       ctx,
+		fsys:      fsys,
+		root:      root,
+		vfs:       VFS,
+		dir:       rootDir,
+		node:      make(map[string]*Node, len(names)),
+		rawFS:     rawFS,
+		callbacks: callbacks,
+	}
+	for _, name := range names {
+		vfsNode, err := rootDir.Stat(name)
+		require.NoError(t, err)
+		fixture.node[name] = attachMount2Node(ctx, t, fsys, root, vfsNode)
+	}
+	return fixture
+}
+
+func attachMount2Node(ctx context.Context, t *testing.T, fsys *FS, root *Node, vfsNode vfs.Node) *Node {
+	t.Helper()
+	node := newNode(fsys, vfsNode)
+	var out fuse.EntryOut
+	fsys.setEntryOut(vfsNode, &out)
+	inode := root.NewInode(ctx, node, fusefs.StableAttr{Mode: out.Attr.Mode, Ino: vfsNode.Inode()})
+	require.True(t, root.EmbeddedInode().AddChild(vfsNode.Name(), inode, false), "add child %q", vfsNode.Name())
+	return node
+}
+
+func TestFSPruneCandidates(t *testing.T) {
+	fixture := newMount2NodeFixture(t, "shared", "b-only", "unattached")
+
+	mountOpt := mountlib.Opt
+	fsysB := NewFS(fixture.vfs, &mountOpt)
+	rootB := newNode(fsysB, fixture.dir)
+	fsysB.root = rootB
+	fusefs.NewNodeFS(rootB, &fusefs.Options{})
+
+	shared, err := fixture.dir.Stat("shared")
+	require.NoError(t, err)
+	sharedB := attachMount2Node(fixture.ctx, t, fsysB, rootB, shared)
+	foreign := &Node{}
+	shared.SetSys(foreign)
+	require.Same(t, fixture.node["shared"], fixture.fsys.nodeFor(shared))
+	require.Same(t, sharedB, fsysB.nodeFor(shared))
+	require.NotSame(t, foreign, fixture.fsys.nodeFor(shared))
+	require.NotSame(t, foreign, fsysB.nodeFor(shared))
+
+	bOnly, err := fixture.dir.Stat("b-only")
+	require.NoError(t, err)
+	bOnly.SetAux(fixture.fsys, nil)
+	bOnlyB := attachMount2Node(fixture.ctx, t, fsysB, rootB, bOnly)
+	bOnly.SetSys(foreign)
+	require.Nil(t, fixture.fsys.nodeFor(bOnly))
+	require.Same(t, bOnlyB, fsysB.nodeFor(bOnly))
+
+	unattached, err := fixture.dir.Stat("unattached")
+	require.NoError(t, err)
+	unattached.SetAux(fixture.fsys, nil)
+	unattachedA := newNode(fixture.fsys, unattached)
+	var out fuse.EntryOut
+	fixture.fsys.setEntryOut(unattached, &out)
+	unattachedInode := fixture.root.NewInode(fixture.ctx, unattachedA, fusefs.StableAttr{
+		Mode: out.Attr.Mode,
+		Ino:  unattached.Inode(),
+	})
+	require.NotZero(t, unattachedInode.StableAttr().Ino)
+	_, parent := unattachedInode.Parent()
+	require.Nil(t, parent)
+
+	ownedInode := fixture.node["shared"].EmbeddedInode()
+	require.NotZero(t, ownedInode.StableAttr().Ino)
+	_, parent = ownedInode.Parent()
+	require.NotNil(t, parent)
+
+	got := fixture.fsys.pruneCandidates([]vfs.Node{
+		shared,
+		shared,
+		fixture.dir,
+		bOnly,
+		unattached,
+	})
+	require.Equal(t, []*fusefs.Inode{ownedInode}, got)
+
+	got = fsysB.pruneCandidates([]vfs.Node{
+		shared,
+		shared,
+		fixture.dir,
+		bOnly,
+		unattached,
+	})
+	require.Equal(t, []*fusefs.Inode{sharedB.EmbeddedInode(), bOnlyB.EmbeddedInode()}, got)
+}
+
+func TestFSInvalidateContentOwnership(t *testing.T) {
+	fixture := newMount2NodeFixture(t, "shared", "a-only")
+
+	mountOpt := mountlib.Opt
+	fsysB := NewFS(fixture.vfs, &mountOpt)
+	rootB := newNode(fsysB, fixture.dir)
+	fsysB.root = rootB
+	callbacksB := &recordingServerCallbacks{}
+	fusefs.NewNodeFS(rootB, &fusefs.Options{ServerCallbacks: callbacksB})
+
+	sharedNode, err := fixture.dir.Stat("shared")
+	require.NoError(t, err)
+	shared := sharedNode.(*vfs.File)
+	sharedB := attachMount2Node(fixture.ctx, t, fsysB, rootB, shared)
+	shared.SetSys(sharedB)
+
+	fixture.fsys.InvalidateContent(shared)
+	require.Equal(t, 1, fixture.callbacks.inodeCallCount())
+	require.Zero(t, callbacksB.inodeCallCount())
+
+	aOnlyNode, err := fixture.dir.Stat("a-only")
+	require.NoError(t, err)
+	aOnly := aOnlyNode.(*vfs.File)
+	aOnly.SetSys(fixture.node["a-only"])
+
+	fsysB.InvalidateContent(aOnly)
+	require.Equal(t, 1, fixture.callbacks.inodeCallCount())
+	require.Zero(t, callbacksB.inodeCallCount())
+}
+
+func TestFSInvalidateContentSkipsUnannouncedInode(t *testing.T) {
+	fixture := newMount2NodeFixture(t, "attached", "unannounced")
+
+	attachedNode, err := fixture.dir.Stat("attached")
+	require.NoError(t, err)
+	fixture.fsys.InvalidateContent(attachedNode.(*vfs.File))
+	require.Equal(t, 1, fixture.callbacks.inodeCallCount())
+
+	unannouncedNode, err := fixture.dir.Stat("unannounced")
+	require.NoError(t, err)
+	unannounced := unannouncedNode.(*vfs.File)
+	unannounced.SetAux(fixture.fsys, nil)
+	node := newNode(fixture.fsys, unannounced)
+	var out fuse.EntryOut
+	fixture.fsys.setEntryOut(unannounced, &out)
+	inode := fixture.root.NewInode(fixture.ctx, node, fusefs.StableAttr{
+		Mode: out.Attr.Mode,
+		Ino:  unannounced.Inode(),
+	})
+	_, parent := inode.Parent()
+	require.Nil(t, parent)
+
+	fixture.fsys.InvalidateContent(unannounced)
+	require.Equal(t, 1, fixture.callbacks.inodeCallCount())
+}
+
+func TestNotifySupport(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		settings    fuse.InitIn
+		links       bool
+		wantPrune   bool
+		wantContent bool
+	}{
+		{
+			name:     "no support",
+			settings: fuse.InitIn{},
+			links:    true,
+		},
+		{
+			name: "before prune protocol",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 44,
+			},
+		},
+		{
+			name: "prune protocol",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 45,
+			},
+			wantPrune: true,
+		},
+		{
+			name: "links disabled",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 45,
+				Flags: fuse.CAP_CACHE_SYMLINKS,
+			},
+			wantPrune: true,
+		},
+		{
+			name: "cache symlinks unavailable",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 45,
+			},
+			links:     true,
+			wantPrune: true,
+		},
+		{
+			name: "inode notification unavailable",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 11,
+				Flags: fuse.CAP_CACHE_SYMLINKS,
+			},
+			links: true,
+		},
+		{
+			name: "content only",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 12,
+				Flags: fuse.CAP_CACHE_SYMLINKS,
+			},
+			links:       true,
+			wantContent: true,
+		},
+		{
+			name: "all support",
+			settings: fuse.InitIn{
+				Major: 7,
+				Minor: 45,
+				Flags: fuse.CAP_CACHE_SYMLINKS,
+			},
+			links:       true,
+			wantPrune:   true,
+			wantContent: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			prune, content := notifySupport(&test.settings, test.links)
+			require.Equal(t, test.wantPrune, prune, "prune")
+			require.Equal(t, test.wantContent, content, "content")
+		})
+	}
+}
+
 type foreignInodeNode struct {
 	fusefs.Inode
 }
 
 var _ fusefs.InodeEmbedder = (*foreignInodeNode)(nil)
+
+type synchronizedAuxNode struct {
+	*vfs.File
+
+	attachAttempt chan struct{}
+	releaseAttach chan struct{}
+}
+
+func (n *synchronizedAuxNode) waitForAttach() {
+	n.attachAttempt <- struct{}{}
+	<-n.releaseAttach
+}
+
+func (n *synchronizedAuxNode) SetAux(owner, value any) {
+	n.waitForAttach()
+	n.File.SetAux(owner, value)
+}
+
+func (n *synchronizedAuxNode) LoadOrStoreAux(owner, value any) (actual any, loaded bool) {
+	n.waitForAttach()
+	return n.File.LoadOrStoreAux(owner, value)
+}
+
+func TestNewNodeConcurrentFirstLookupKeepsLiveMapping(t *testing.T) {
+	fixture := newMount2NodeFixture(t)
+	require.NoError(t, fixture.vfs.AddVirtual("file1", 1, false))
+	vfsNode, err := fixture.dir.Stat("file1")
+	require.NoError(t, err)
+	vfsFile, ok := vfsNode.(*vfs.File)
+	require.True(t, ok, "node is %T", vfsNode)
+	wrapped := &synchronizedAuxNode{
+		File:          vfsFile,
+		attachAttempt: make(chan struct{}),
+		releaseAttach: make(chan struct{}),
+	}
+
+	nodes := make([]*Node, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range nodes {
+		wg.Go(func() {
+			<-start
+			nodes[i] = newNode(fixture.fsys, wrapped)
+		})
+	}
+	close(start)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(wrapped.releaseAttach) })
+	}
+	defer release()
+	for attempt := range 2 {
+		select {
+		case <-wrapped.attachAttempt:
+		case <-time.After(time.Second):
+			t.Fatalf("attachment attempts = %d, want 2", attempt)
+		}
+	}
+	release()
+	wg.Wait()
+
+	require.Same(t, nodes[0], nodes[1], "concurrent first lookups returned different bridge nodes")
+	stable := fusefs.StableAttr{Mode: fuse.S_IFREG, Ino: vfsNode.Inode()}
+	inode := fixture.root.NewInode(fixture.ctx, nodes[0], stable)
+	require.True(t, fixture.root.EmbeddedInode().AddChild("racing-file", inode, false))
+	require.Same(t, nodes[0], fixture.fsys.nodeFor(wrapped), "auxiliary slot does not resolve the live bridge node")
+	require.Equal(t, stable, inode.StableAttr())
+}
+
+func TestNewNodeUnexpectedAuxValueReturnsCandidate(t *testing.T) {
+	fixture := newMount2NodeFixture(t)
+	require.NoError(t, fixture.vfs.AddVirtual("file1", 1, false))
+	vfsNode, err := fixture.dir.Stat("file1")
+	require.NoError(t, err)
+	unexpected := new(int)
+	vfsNode.SetAux(fixture.fsys, unexpected)
+
+	node := newNode(fixture.fsys, vfsNode)
+	require.NotNil(t, node)
+	require.Same(t, unexpected, vfsNode.Aux(fixture.fsys), "unexpected auxiliary value should be preserved")
+}
 
 func TestNodeLookupChildFallback(t *testing.T) {
 	for _, tc := range []struct {
@@ -319,6 +924,82 @@ func TestMount2OpendirHandleStaleness(t *testing.T) {
 	var out fuse.EntryOut
 	_, errno = dirHandle.Lookup(fixture.ctx, "file2", &out)
 	require.Equal(t, syscall.ENOENT, errno, "handle Lookup should reflect external removal")
+}
+
+func TestMount2OpendirHandleLookupUsesVFSInode(t *testing.T) {
+	fixture := newMount2NodeFixture(t)
+	require.NoError(t, fixture.vfs.AddVirtual("file1", 1, false))
+	vfsNode, err := fixture.dir.Stat("file1")
+	require.NoError(t, err)
+
+	handle := &mount2DirHandle{parent: fixture.root, dir: fixture.dir}
+	var out fuse.EntryOut
+	inode, errno := handle.Lookup(fixture.ctx, "file1", &out)
+	require.Equal(t, syscall.Errno(0), errno, "handle Lookup errno")
+	require.NotNil(t, inode)
+	assert.Equal(t, vfsNode.Inode(), out.Attr.Ino)
+	assert.Equal(t, vfsNode.Inode(), inode.StableAttr().Ino)
+}
+
+func assertMount2DirectoryReadInodes(ctx context.Context, t *testing.T, node *Node, wantSelf, wantParent uint64) {
+	t.Helper()
+	stream, errno := node.Readdir(ctx)
+	require.Equal(t, syscall.Errno(0), errno, "Readdir errno")
+	defer stream.Close()
+	dot, errno := stream.Next()
+	require.Equal(t, syscall.Errno(0), errno, "Readdir dot errno")
+	assert.Equal(t, ".", dot.Name)
+	assert.Equal(t, wantSelf, dot.Ino)
+	dotDot, errno := stream.Next()
+	require.Equal(t, syscall.Errno(0), errno, "Readdir dot-dot errno")
+	assert.Equal(t, "..", dotDot.Name)
+	assert.Equal(t, wantParent, dotDot.Ino)
+
+	fh, _, errno := node.OpendirHandle(ctx, 0)
+	require.Equal(t, syscall.Errno(0), errno, "OpendirHandle errno")
+	handle, ok := fh.(*mount2DirHandle)
+	require.True(t, ok, "handle is %T", fh)
+	defer handle.Releasedir(ctx, 0)
+	handleDot, errno := handle.Readdirent(ctx)
+	require.Equal(t, syscall.Errno(0), errno, "handle dot errno")
+	require.NotNil(t, handleDot)
+	assert.Equal(t, ".", handleDot.Name)
+	assert.Equal(t, wantSelf, handleDot.Ino)
+	handleDotDot, errno := handle.Readdirent(ctx)
+	require.Equal(t, syscall.Errno(0), errno, "handle dot-dot errno")
+	require.NotNil(t, handleDotDot)
+	assert.Equal(t, "..", handleDotDot.Name)
+	assert.Equal(t, wantParent, handleDotDot.Ino)
+}
+
+func TestMount2DirectoryReadInodes(t *testing.T) {
+	fixture := newMount2NodeFixture(t)
+	rootInode := fixture.dir.Inode()
+	require.NotZero(t, rootInode)
+
+	assertMount2DirectoryReadInodes(fixture.ctx, t, fixture.root, rootInode, rootInode)
+
+	var out fuse.AttrOut
+	status := fixture.rawFS.GetAttr(context.Background(), &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: 1}}, &out)
+	require.Equal(t, fuse.OK, status, "root GetAttr status")
+	assert.Equal(t, rootInode, out.Ino)
+
+	require.NoError(t, fixture.vfs.AddVirtual("dir", 0, true))
+	vfsNode, err := fixture.dir.Stat("dir")
+	require.NoError(t, err)
+	vfsDir, ok := vfsNode.(*vfs.Dir)
+	require.True(t, ok, "node is %T", vfsNode)
+	dirNode := attachMount2Node(fixture.ctx, t, fixture.fsys, fixture.root, vfsDir)
+	assertMount2DirectoryReadInodes(fixture.ctx, t, dirNode, vfsDir.Inode(), rootInode)
+
+	require.NoError(t, fixture.vfs.AddVirtual("detached", 0, true))
+	vfsNode, err = fixture.dir.Stat("detached")
+	require.NoError(t, err)
+	vfsDir, ok = vfsNode.(*vfs.Dir)
+	require.True(t, ok, "node is %T", vfsNode)
+	detached := newNode(fixture.fsys, vfsDir)
+	fixture.root.NewInode(fixture.ctx, detached, fusefs.StableAttr{Mode: fuse.S_IFDIR, Ino: vfsDir.Inode()})
+	assert.Zero(t, detached.parentDirEntryInode(), "detached node should not report itself as its parent")
 }
 
 func TestMount2OpendirHandleVirtualEntries(t *testing.T) {

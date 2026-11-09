@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	fusefs "github.com/hanwen/go-fuse/v2/fs"
@@ -53,18 +54,19 @@ func mountOptions(fsys *FS, f fs.Fs, opt *mountlib.Options) (mountOpts *fuse.Mou
 	}
 
 	mountOpts = &fuse.MountOptions{
-		AllowOther:         fsys.opt.AllowOther,
-		FsName:             opt.DeviceName,
-		Name:               "rclone",
-		DisableXAttrs:      true,
-		Debug:              fsys.opt.DebugFUSE,
-		MaxReadAhead:       effectiveReadAhead,
-		MaxWrite:           effectiveMaxWrite,
-		DisableReadDirPlus: false,
-		IDMappedMount:      opt.AllowIDMap,
-		MaxStackDepth:      fsys.opt.MaxStackDepth,
-		ExtraCapabilities:  fuse.CAP_ASYNC_DIO,
-		SyncRead:           !opt.AsyncRead,
+		AllowOther:           fsys.opt.AllowOther,
+		FsName:               opt.DeviceName,
+		Name:                 "rclone",
+		DisableXAttrs:        true,
+		Debug:                fsys.opt.DebugFUSE,
+		MaxReadAhead:         effectiveReadAhead,
+		MaxWrite:             effectiveMaxWrite,
+		DisableReadDirPlus:   false,
+		IDMappedMount:        opt.AllowIDMap,
+		MaxStackDepth:        fsys.opt.MaxStackDepth,
+		ExtraCapabilities:    fuse.CAP_ASYNC_DIO,
+		SyncRead:             !opt.AsyncRead,
+		EnableSymlinkCaching: fsys.VFS.Opt.Links,
 		// Lift the kernel async-request cap above go-fuse's default of 12 so
 		// high-fanout reads aren't throttled by FUSE backing-dev congestion.
 		// The congestion threshold follows the kernel-FUSE convention of
@@ -377,6 +379,15 @@ func mountOptions(fsys *FS, f fs.Fs, opt *mountlib.Options) (mountOpts *fuse.Mou
 	return mountOpts
 }
 
+// notifySupport reports which kernel notifications this mount may use.
+func notifySupport(ks *fuse.InitIn, links bool) (prune, content bool) {
+	prune = ks.SupportsNotify(fuse.NOTIFY_PRUNE)
+	content = links &&
+		ks.Flags64()&fuse.CAP_CACHE_SYMLINKS != 0 &&
+		ks.SupportsNotify(fuse.NOTIFY_INVAL_INODE)
+	return prune, content
+}
+
 // setNegativeTimeout wires NegativeTimeout into opts when AttrTimeout > 0.
 //
 // EntryTimeout, AttrTimeout, and NegativeTimeout intentionally alias the
@@ -424,11 +435,50 @@ func mount(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error
 	if err != nil {
 		return nil, nil, "", err
 	}
+	opts.RootStableAttr = &fusefs.StableAttr{Ino: root.vfsDir.Load().Inode()}
 
 	rawFS := fusefs.NewNodeFS(root, &opts)
 	server, err := fuse.NewServer(rawFS, mountpoint, &opts.MountOptions)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	// FOPEN_CACHE_DIR needs protocol 7.28 (Linux 4.20). At --dir-cache-time 0
+	// or less the VFS usually rebuilds a directory's listing between opens, so
+	// the cache would rarely hit.
+	// Set before Serve so no request sees the field change.
+	fsys.dirCache = opt.KernelDirCache && VFS.Opt.DirCacheTime > 0 && runtime.GOOS == "linux" && server.KernelSettings().SupportsVersion(7, 28)
+	prune, content := notifySupport(server.KernelSettings(), VFS.Opt.Links)
+	registeredPruner := false
+	if prune {
+		VFS.SetPruner(fsys, fsys)
+		registeredPruner = true
+		fs.Infof(f, "NotifyPrune supported: registered VFS pruner")
+	} else {
+		fs.Infof(f, "NotifyPrune unsupported: VFS pruner not registered")
+	}
+	registeredContentInvalidator := false
+	switch {
+	case !VFS.Opt.Links:
+	case server.KernelSettings().Flags64()&fuse.CAP_CACHE_SYMLINKS == 0:
+		fs.Infof(f, "Symlink caching unsupported: VFS content invalidator not registered")
+	case !content:
+		fs.Infof(f, "NotifyContent unsupported: VFS content invalidator not registered")
+	default:
+		VFS.SetContentInvalidator(fsys, fsys)
+		registeredContentInvalidator = true
+		fs.Infof(f, "Symlink caching supported: registered VFS content invalidator")
+	}
+
+	var unregisterOnce sync.Once
+	unregister := func() {
+		unregisterOnce.Do(func() {
+			if registeredPruner {
+				VFS.SetPruner(fsys, nil)
+			}
+			if registeredContentInvalidator {
+				VFS.SetContentInvalidator(fsys, nil)
+			}
+		})
 	}
 
 	umount := func() error {
@@ -442,12 +492,14 @@ func mount(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error
 	errs := make(chan error, 1)
 	go func() {
 		server.Serve()
+		unregister()
 		errs <- nil
 	}()
 
 	fs.Debugf(f, "Waiting for the mount to start...")
 	err = server.WaitMount()
 	if err != nil {
+		unregister()
 		return nil, nil, "", err
 	}
 

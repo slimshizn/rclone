@@ -32,6 +32,11 @@ var OptionsInfo = fs.Options{{
 	Help:    "Time to cache directory entries for",
 	Groups:  "VFS",
 }, {
+	Name:    "vfs_dir_cache_stats",
+	Default: false,
+	Help:    "Count directory cache misses and keeps in vfs/stats and log each miss",
+	Groups:  "VFS",
+}, {
 	Name:    "vfs_refresh",
 	Default: false,
 	Help:    "Refreshes the directory cache recursively in the background on start",
@@ -191,6 +196,11 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Set the extension to read metadata from.",
 	Groups:  "VFS",
+}, {
+	Name:    "vfs_no_entry_identity",
+	Default: false,
+	Help:    "Don't use the identity the backend reports for files and directories in inode numbers (use the path only)",
+	Groups:  "VFS",
 }}
 
 func init() {
@@ -206,6 +216,7 @@ type Options struct {
 	NoModTime           bool          `config:"no_modtime"`     // don't read mod times for files
 	DirCacheTime        fs.Duration   `config:"dir_cache_time"` // how long to consider directory listing cache valid
 	Refresh             bool          `config:"vfs_refresh"`    // refreshes the directory listing recursively on start
+	DirCacheStats       bool          `config:"vfs_dir_cache_stats"`
 	PollInterval        fs.Duration   `config:"poll_interval"`
 	Umask               FileMode      `config:"umask"`
 	UID                 uint32        `config:"uid"`
@@ -235,6 +246,7 @@ type Options struct {
 	HandleCaching       fs.Duration   `config:"vfs_handle_caching"`     // time to keep handle alive after last close
 	MetadataExtension   string        `config:"vfs_metadata_extension"` // if set respond to files with this extension with metadata
 	SkipMetadata        bool          `config:"vfs_skip_metadata"`      // VFS will skip setting the metadata on the underlying files & directories
+	NoEntryIdentity     bool          `config:"vfs_no_entry_identity"`  // make inode numbers from the path only
 }
 
 // Opt is the default options modified by the environment variables and command line flags

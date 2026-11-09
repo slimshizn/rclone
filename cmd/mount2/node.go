@@ -27,6 +27,7 @@ References:
 // Node represents a directory or file
 type Node struct {
 	fsys *FS
+	gen  uint64
 	fusefs.Inode
 	// vfsDir caches parent-namespace directory identity, not directory state.
 	// The general rule prohibits a second long-lived vfs.Node pointer on *Node
@@ -49,12 +50,19 @@ type Node struct {
 	// the pre-rename namespace; operations resolve through the kernel parent
 	// identity supplied for their inode.
 	vfsDir atomic.Pointer[vfs.Dir]
+
+	// dir holds the kernel directory cache state. It is set when the Node
+	// is built, for directories only and when --kernel-dir-cache is on, and
+	// is never written again.
+	dir *dirState
 }
 
 // Node types must be InodeEmbedders
 var _ fusefs.InodeEmbedder = (*Node)(nil)
 
-// newNode creates a new fusefs.Node from a vfs Node
+// newNode returns the FUSE node attached to a VFS node, creating and attaching
+// one if needed. A VFS node maps to one attached FUSE node. If the owner slot
+// contains an unexpected type, newNode returns a new unattached FUSE node.
 func newNode(fsys *FS, vfsNode vfs.Node) (node *Node) {
 	// Check the vfsNode to see if it has a fuse Node cached
 	// We must return the same fuse nodes for vfs Nodes
@@ -63,13 +71,24 @@ func newNode(fsys *FS, vfsNode vfs.Node) (node *Node) {
 	}
 	node = &Node{
 		fsys: fsys,
+		gen:  fsys.gen.Add(1),
 	}
 	if dir, ok := vfsNode.(*vfs.Dir); ok {
 		node.vfsDir.Store(dir)
+		if fsys.opt.KernelDirCache {
+			node.dir = &dirState{}
+		}
 	}
-	// Cache the node for later
-	vfsNode.SetAux(fsys, node)
+	actual, _ := vfsNode.LoadOrStoreAux(fsys, node)
+	if actualNode, ok := actual.(*Node); ok {
+		return actualNode
+	}
+	fs.Errorf(vfsNode, "Unexpected auxiliary value type %T for FUSE node", actual)
 	return node
+}
+
+func (n *Node) stableAttr(mode uint32, ino uint64) fusefs.StableAttr {
+	return fusefs.StableAttr{Mode: mode, Ino: ino, Gen: n.gen}
 }
 
 // Path returns the path of the node relative to the root
@@ -308,7 +327,7 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (ino
 
 	newNode := newNode(n.fsys, vfsNode)
 
-	return n.NewInode(ctx, newNode, fusefs.StableAttr{Mode: out.Attr.Mode, Ino: vfsNode.Inode()}), 0
+	return n.NewInode(ctx, newNode, newNode.stableAttr(out.Attr.Mode, vfsNode.Inode())), 0
 }
 
 var _ = (fusefs.NodeLookuper)((*Node)(nil))
@@ -327,6 +346,20 @@ func (n *Node) Opendir(ctx context.Context) syscall.Errno {
 }
 
 var _ = (fusefs.NodeOpendirer)((*Node)(nil))
+
+// parentDirEntryInode returns the parent inode, treating the root as its own parent.
+// It returns zero when the node is detached from the bridge tree.
+func (n *Node) parentDirEntryInode() uint64 {
+	inode := n.EmbeddedInode()
+	_, parent := inode.Parent()
+	if parent != nil {
+		return parent.StableAttr().Ino
+	}
+	if n.fsys != nil && n.fsys.root == n {
+		return inode.StableAttr().Ino
+	}
+	return 0
+}
 
 // Readdir opens a stream of directory entries.
 //
@@ -356,12 +389,12 @@ func (n *Node) Readdir(ctx context.Context) (ds fusefs.DirStream, errno syscall.
 	items[0] = fuse.DirEntry{
 		Mode: fuse.S_IFDIR,
 		Name: ".",
-		Ino:  0, // FIXME
+		Ino:  vfsDir.Inode(),
 	}
 	items[1] = fuse.DirEntry{
 		Mode: fuse.S_IFDIR,
 		Name: "..",
-		Ino:  0, // FIXME
+		Ino:  n.parentDirEntryInode(),
 	}
 	// The result is unsorted because POSIX readdir does not require sorted output.
 	return fusefs.NewListDirStream(items), 0
@@ -383,7 +416,7 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	}
 	newNode := newNode(n.fsys, newDir)
 	n.fsys.setEntryOut(newDir, out)
-	newInode := n.NewInode(ctx, newNode, fusefs.StableAttr{Mode: out.Attr.Mode, Ino: newDir.Inode()})
+	newInode := n.NewInode(ctx, newNode, newNode.stableAttr(out.Attr.Mode, newDir.Inode()))
 	return newInode, 0
 }
 
@@ -425,7 +458,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	n.fsys.setEntryOut(vfsNode, out)
 	newNode := newNode(n.fsys, vfsNode)
 	fs.Debugf(nil, "attr=%#v", out.Attr)
-	newInode := n.NewInode(ctx, newNode, fusefs.StableAttr{Mode: out.Attr.Mode, Ino: vfsNode.Inode()})
+	newInode := n.NewInode(ctx, newNode, newNode.stableAttr(out.Attr.Mode, vfsNode.Inode()))
 	return newInode, fh, 0, 0
 }
 
@@ -574,7 +607,7 @@ func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 
 	n.fsys.setEntryOut(vfsNode, out)
 	newNode := newNode(n.fsys, vfsNode)
-	newInode := n.NewInode(ctx, newNode, fusefs.StableAttr{Mode: out.Attr.Mode, Ino: vfsNode.Inode()})
+	newInode := n.NewInode(ctx, newNode, newNode.stableAttr(out.Attr.Mode, vfsNode.Inode()))
 
 	return newInode, 0
 }

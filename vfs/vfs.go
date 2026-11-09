@@ -59,6 +59,10 @@ func Help() string {
 type Node interface {
 	os.FileInfo
 	IsFile() bool
+	// Inode returns a deterministic hash of the path, kind and backend identity.
+	// It is stable across cache forgetting and restarts, and unique with high
+	// probability rather than by guarantee. A file or directory created through
+	// the VFS has a temporary number until its node is rebuilt.
 	Inode() uint64
 	SetModTime(modTime time.Time) error
 	Sync() error
@@ -71,6 +75,7 @@ type Node interface {
 	Path() string
 	SetSys(any)
 	Aux(owner any) any
+	LoadOrStoreAux(owner, value any) (actual any, loaded bool)
 	SetAux(owner, value any)
 }
 
@@ -183,19 +188,27 @@ var (
 
 // VFS represents the top level filing system
 type VFS struct {
-	f           fs.Fs
-	ctx         context.Context
-	root        *Dir
-	Opt         vfscommon.Options
-	cache       *vfscache.Cache
-	cancel      context.CancelFunc
-	cancelCache context.CancelFunc
-	usageMu     sync.Mutex
-	usageTime   time.Time
-	usage       *fs.Usage
-	pollMu      sync.Mutex
-	pollChan    chan time.Duration
-	inUse       atomic.Int32 // count of number of opens
+	f                       fs.Fs
+	ctx                     context.Context
+	root                    *Dir
+	Opt                     vfscommon.Options
+	cache                   *vfscache.Cache
+	cancel                  context.CancelFunc
+	cancelCache             context.CancelFunc
+	usageMu                 sync.Mutex
+	usageTime               time.Time
+	usage                   *fs.Usage
+	pollMu                  sync.Mutex
+	pollChan                chan time.Duration
+	inUse                   atomic.Int32 // count of number of opens
+	prunerStore             atomic.Pointer[[]prunerEntry]
+	contentInvalidatorStore atomic.Pointer[[]contentInvalidatorEntry]
+	dirGeneration           atomic.Uint64             // source of Dir listing generations
+	dirKeeps                atomic.Uint64             // expired listings that were unchanged, see Options.DirCacheStats
+	dirMisses               atomic.Uint64             // expired listings that had changed, see Options.DirCacheStats
+	dirStatsMu              sync.Mutex                // protects the following, always the innermost lock
+	dirStatsRecords         map[string]dirStatsRecord // listings dropped by the cleanup timer, by directory path
+	dirStatsSwept           time.Time                 // time of the last sweep of dirStatsRecords
 }
 
 // Keep track of active VFS keyed on fs.ConfigString(f)
@@ -345,6 +358,13 @@ func (vfs *VFS) Stats() (out rc.Params) {
 
 	if vfs.cache != nil {
 		out["diskCache"] = vfs.cache.Stats()
+	}
+
+	if vfs.Opt.DirCacheStats {
+		out["dirCache"] = rc.Params{
+			"keeps":  vfs.dirKeeps.Load(),
+			"misses": vfs.dirMisses.Load(),
+		}
 	}
 
 	return out
@@ -516,13 +536,6 @@ func (vfs *VFS) WaitForWriters(timeout time.Duration) {
 func (vfs *VFS) Root() (*Dir, error) {
 	// fs.Debugf(vfs.f, "Root()")
 	return vfs.root, nil
-}
-
-var inodeCount atomic.Uint64
-
-// newInode creates a new unique inode number
-func newInode() (inode uint64) {
-	return inodeCount.Add(1)
 }
 
 // Stat finds the Node by path starting from the root

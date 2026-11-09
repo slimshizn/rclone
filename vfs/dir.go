@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -43,6 +45,8 @@ type Dir struct {
 	virtual  map[string]vState    // virtual directory entries - may be nil
 	statRead map[string]time.Time // time directory entry last stat-ed
 
+	generation uint64 // listing generation, see Generation
+
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime   time.Time
 
@@ -74,15 +78,44 @@ func newDir(vfs *VFS, f fs.Fs, parent *Dir, fsDir fs.Directory) *Dir {
 		entry:    fsDir,
 		path:     fsDir.Remote(),
 		modTime:  fsDir.ModTime(vfs.ctx),
-		inode:    newInode(),
+		inode:    vfs.dirInode(fsDir),
 		items:    make(map[string]Node),
 		statRead: make(map[string]time.Time),
+
+		generation: vfs.dirGeneration.Add(1),
 	}
 	// Set timer up like this to avoid race of d.cacheCleanup being called
 	// before d.cleanupTimer is assigned to
 	d.cleanupTimer = time.AfterFunc(time.Hour, d.cacheCleanup)
 	d.cleanupTimer.Reset(time.Duration(vfs.Opt.DirCacheTime * 2))
 	return d
+}
+
+// dirCacheStatsWindow is how long after a listing was read that a re-list
+// after a cleanup forget still counts as a miss or a keep.
+const dirCacheStatsWindow = time.Hour
+
+// dirStatsRecord is what is kept of a listing the cleanup timer dropped.
+type dirStatsRecord struct {
+	read time.Time // read time of the dropped listing
+	sum  uint64    // listingSum of the dropped listing
+}
+
+// _bumpGeneration gives the directory a new listing generation. The
+// generation comes from the VFS so a rebuilt Dir never repeats a value.
+//
+// must be called with the Dir lock held for writing
+func (d *Dir) _bumpGeneration() {
+	d.generation = d.vfs.dirGeneration.Add(1)
+}
+
+// bumpGeneration gives the directory a new listing generation.
+//
+// must be called without the Dir lock held
+func (d *Dir) bumpGeneration() {
+	d.mu.Lock()
+	d._bumpGeneration()
+	d.mu.Unlock()
 }
 
 // resetStatRead clears the per-entry stat cache.
@@ -112,7 +145,93 @@ func (d *Dir) cacheCleanup() {
 	d.mu.Unlock()
 
 	if stale {
+		if d.vfs.Opt.DirCacheStats {
+			d.saveDirStats(when)
+		}
 		d.ForgetAll()
+	}
+}
+
+// listingSum returns a sum over items that does not depend on map order and
+// changes when a name is added, removed or changes entry type.
+func listingSum(items map[string]Node) (sum uint64) {
+	h := fnv.New64a()
+	for name, node := range items {
+		h.Reset()
+		_, _ = h.Write([]byte(name))
+		kind := byte('f')
+		if _, ok := node.(*Dir); ok {
+			kind = 'd'
+		}
+		_, _ = h.Write([]byte{kind})
+		sum += h.Sum64()
+	}
+	return sum
+}
+
+// saveDirStats keeps a record of the listing of d and of each directory
+// below it that has one no older than dirCacheStatsWindow, so a re-list after
+// the cleanup forget can still be counted. It drops the records that are
+// older than dirCacheStatsWindow, at most once per window.
+//
+// must be called without the Dir lock held
+func (d *Dir) saveDirStats(when time.Time) {
+	var records map[string]dirStatsRecord
+	d.walk(func(dir *Dir) {
+		// NB dir.mu is held by walk() here
+		if dir.read.IsZero() || when.Sub(dir.read) > dirCacheStatsWindow {
+			return
+		}
+		if records == nil {
+			records = make(map[string]dirStatsRecord)
+		}
+		records[dir.path] = dirStatsRecord{read: dir.read, sum: listingSum(dir.items)}
+	})
+
+	vfs := d.vfs
+	vfs.dirStatsMu.Lock()
+	defer vfs.dirStatsMu.Unlock()
+	if len(records) > 0 {
+		if vfs.dirStatsRecords == nil {
+			vfs.dirStatsRecords = make(map[string]dirStatsRecord, len(records))
+		}
+		maps.Copy(vfs.dirStatsRecords, records)
+	}
+	if when.Sub(vfs.dirStatsSwept) > dirCacheStatsWindow {
+		for path, record := range vfs.dirStatsRecords {
+			if when.Sub(record.read) > dirCacheStatsWindow {
+				delete(vfs.dirStatsRecords, path)
+			}
+		}
+		vfs.dirStatsSwept = when
+	}
+}
+
+// takeDirStats removes and returns the record for the directory at path.
+//
+// May be called with a Dir lock held.
+func (vfs *VFS) takeDirStats(path string) (record dirStatsRecord, found bool) {
+	vfs.dirStatsMu.Lock()
+	defer vfs.dirStatsMu.Unlock()
+	record, found = vfs.dirStatsRecords[path]
+	delete(vfs.dirStatsRecords, path)
+	return record, found
+}
+
+// cancelDirStats removes the records of the directory at path and of each of
+// its ancestors, as a forget there means a re-list is not a cache expiry.
+func (vfs *VFS) cancelDirStats(path string) {
+	vfs.dirStatsMu.Lock()
+	defer vfs.dirStatsMu.Unlock()
+	if len(vfs.dirStatsRecords) == 0 {
+		return
+	}
+	for {
+		delete(vfs.dirStatsRecords, path)
+		if path == "" {
+			return
+		}
+		path = vfscommon.FindParent(path)
 	}
 }
 
@@ -248,29 +367,78 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 		}
 	}
 
+	pruners := d.vfs.pruners()
 	d.mu.RUnlock()
 
-	// We run this part with Lock so we can modify the Dir
+	victims, hasVirtual := d.clearAndCollect(len(pruners) != 0)
 
+	if len(victims) > 0 {
+		for _, pruner := range pruners {
+			pruner.PruneInodes(victims)
+		}
+	}
+
+	return hasVirtual
+}
+
+// clearAndCollect acquires d.mu, purges virtuals, computes hasVirtual, and either clears items and stops cleanup or rearms cleanup when virtuals remain.
+// It returns the prune victims plus hasVirtual, and defers Unlock for panic safety under cacheCleanup's outer recover.
+func (d *Dir) clearAndCollect(collectPrune bool) (victims []Node, hasVirtual bool) {
+	// We run this part with Lock so we can modify the Dir
 	d.mu.Lock()
+	// Defer unlock so cacheCleanup's outer recover can't strand d.mu locked.
 	defer d.mu.Unlock()
 
 	// Purge any unnecessary virtual entries
 	d._purgeVirtual()
 
 	// Don't clear directory entries if there are virtual entries in this
-	// directory or any children
+	// directory or any children, but still make the listing stale so the
+	// next access re-reads it around the virtual entries
 	hasVirtual = d.hasVirtual()
 	if !hasVirtual {
+		if collectPrune {
+			victims = collectPruneVictims(d.items)
+		}
+		if len(d.items) > 0 {
+			d._bumpGeneration()
+		}
 		d.read = time.Time{}
 		d.items = make(map[string]Node)
 		d.resetStatRead(false)
 		d.cleanupTimer.Stop()
 	} else {
+		d.read = time.Time{}
+		d.resetStatRead(false)
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
 	}
+	return victims, hasVirtual
+}
 
-	return hasVirtual
+func collectPruneVictims(items map[string]Node) []Node {
+	if len(items) == 0 {
+		return nil
+	}
+	victims := make([]Node, 0, len(items))
+	for _, node := range items {
+		if victim := collectPruneVictim(node); victim != nil {
+			victims = append(victims, victim)
+		}
+	}
+	return victims
+}
+
+func collectPruneVictim(node Node) Node {
+	switch n := node.(type) {
+	case *Dir:
+		return n
+	case *File:
+		// Active writers may still use the inode, so exclude them conservatively.
+		if n.activeWriters() == 0 {
+			return n
+		}
+	}
+	return nil
 }
 
 // forgetDirPath clears the cache for itself and all subdirectories if
@@ -286,14 +454,24 @@ func (d *Dir) forgetDirPath(relativePath string) {
 	dir.ForgetAll()
 }
 
-// invalidateDir invalidates the directory cache for absPath relative to the root
+// invalidateDir invalidates the directory cache for absPath relative to
+// the root. When absPath is not cached it invalidates the deepest cached
+// directory on the way to it, as that listing can hide a new hierarchy.
 func (d *Dir) invalidateDir(absPath string) {
-	node := d.vfs.root.cachedNode(absPath)
-	if dir, ok := node.(*Dir); ok {
+	if dir := d.vfs.root.cachedDirOrAncestor(absPath); dir != nil {
 		dir.mu.Lock()
 		if !dir.read.IsZero() {
 			fs.Debugf(dir.path, "invalidating directory cache")
 			dir.read = time.Time{}
+		}
+		// Per-leaf stat freshness is a separate cache domain from the
+		// directory-wide read clock: the single-file stat path records
+		// statRead entries without ever setting read, so a directory can sit
+		// at read == 0 with live statRead entries. Invalidation must always
+		// drop statRead, otherwise ForgetPath cannot force a re-read. Skip the
+		// reset when there is nothing cached so a change-notification storm on
+		// an idle directory does not allocate a fresh map each time.
+		if len(dir.statRead) > 0 {
 			dir.resetStatRead(false)
 		}
 		dir.mu.Unlock()
@@ -325,8 +503,9 @@ func (d *Dir) changeNotify(relativePath string, entryType fs.EntryType) {
 
 // ForgetPath clears the cache for itself and all subdirectories if
 // they match the given path. The path is specified relative from the
-// directory it is called from. The cache of the parent directory is
-// marked as stale, but not cleared otherwise.
+// directory it is called from. The cache of the parent directory, or of
+// its nearest cached ancestor when the parent is not cached, is marked as
+// stale, but not cleared otherwise.
 // It is not possible to traverse the directory tree upwards, i.e.
 // you cannot clear the cache for the Dir's ancestors or siblings.
 func (d *Dir) ForgetPath(relativePath string, entryType fs.EntryType) {
@@ -334,6 +513,9 @@ func (d *Dir) ForgetPath(relativePath string, entryType fs.EntryType) {
 	d.mu.RLock()
 	absPath := join.PathJoin(d.path, relativePath)
 	d.mu.RUnlock()
+	if d.vfs.Opt.DirCacheStats {
+		d.vfs.cancelDirStats(absPath)
+	}
 	if absPath != "" {
 		d.invalidateDir(vfscommon.FindParent(absPath))
 	}
@@ -473,6 +655,9 @@ func name(p string) string {
 func (d *Dir) addObject(node Node) {
 	d.mu.Lock()
 	leaf := node.Name()
+	if d.items[leaf] != node {
+		d._bumpGeneration()
+	}
 	d.items[leaf] = node
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
@@ -536,7 +721,13 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 // from a remote directory listing.
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
+	if _, found := d.items[leaf]; found {
+		d._bumpGeneration()
+	}
 	delete(d.items, leaf)
+	// Drop any per-leaf stat freshness so a later stat cannot report the
+	// removed item as still-known (statRead must never outlive its item).
+	delete(d.statRead, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -630,31 +821,92 @@ func (d *Dir) _readDir() error {
 	when = time.Now()
 
 	// Atomic state update
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	pruners := d.vfs.pruners()
+	collectPrune := len(pruners) != 0
+	contentInvalidators := d.vfs.contentInvalidators()
+	collectContentInvalidation := len(contentInvalidators) != 0
+	var victims []Node
+	var contentInvalidations []contentInvalidationCheck
+	err = func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
 
-	// Double-check staleness to prevent duplicate work
-	if _, stale := d._age(when); !stale {
+		// Double-check staleness to prevent duplicate work
+		if _, stale := d._age(when); !stale {
+			return nil
+		}
+
+		// Snapshot what the stats compare against here, under the lock
+		// that publishes the listing, so a forget or a local change
+		// during the unlocked I/O above can't look like a miss. A zero
+		// read time is a first listing or a listing after a forget, which
+		// count nothing, unless the cleanup timer left a record.
+		var (
+			counted    bool // the listing is compared with an earlier one
+			prevAge    time.Duration
+			generation uint64
+			record     dirStatsRecord
+			fromRecord bool
+		)
+		if vfsOpt.DirCacheStats {
+			if !d.read.IsZero() {
+				counted, prevAge, generation = true, when.Sub(d.read), d.generation
+			} else if rec, found := d.vfs.takeDirStats(d.path); found && when.Sub(rec.read) <= dirCacheStatsWindow {
+				counted, fromRecord, prevAge, record = true, true, when.Sub(rec.read), rec
+			}
+		}
+
+		// Apply changes
+		victims, contentInvalidations, err = d._readDirFromEntries(entries, nil, time.Time{}, collectPrune, collectContentInvalidation)
+		if err != nil {
+			return err
+		}
+
+		if counted {
+			changed := d.generation != generation
+			if fromRecord {
+				changed = listingSum(d.items) != record.sum
+			}
+			d._countRelist(prevAge, changed)
+		}
+
+		d.read = when
+		d.resetStatRead(true)
+		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+
 		return nil
-	}
-
-	// Apply changes
-	err = d._readDirFromEntries(entries, nil, time.Time{})
+	}()
 	if err != nil {
 		return err
 	}
 
-	d.read = when
-	d.resetStatRead(true)
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+	invalidateChangedContent(contentInvalidators, contentInvalidations)
+	if len(victims) > 0 {
+		for _, pruner := range pruners {
+			pruner.PruneInodes(victims)
+		}
+	}
 
 	return nil
 }
 
+// _countRelist counts the re-list of an expired listing as a miss when the
+// listing changed and as a keep when it did not, and logs each miss.
+//
+// must be called with the Dir lock held
+func (d *Dir) _countRelist(age time.Duration, changed bool) {
+	if changed {
+		fs.Infof(d.path, "dir cache miss: listing changed after %v", age)
+		d.vfs.dirMisses.Add(1)
+	} else {
+		d.vfs.dirKeeps.Add(1)
+	}
+}
+
 // update d.items for each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
-func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time) error {
-	return d._readDirFromEntries(dirTree[d.path], dirTree, when)
+func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, collectPrune, collectContentInvalidation bool) (victims []Node, contentInvalidations []contentInvalidationCheck, err error) {
+	return d._readDirFromEntries(dirTree[d.path], dirTree, when, collectPrune, collectContentInvalidation)
 }
 
 // Remove the virtual directory entry leaf
@@ -764,7 +1016,8 @@ func (mv manageVirtuals) add(d *Dir, name string) bool {
 // with virtual entries
 //
 // must be called with the Dir lock held
-func (mv manageVirtuals) end(d *Dir) {
+func (mv manageVirtuals) end(d *Dir, collectPrune bool) (victims []Node) {
+	deleted := false
 	// delete unused d.items
 	for name := range d.items {
 		if _, ok := mv[name]; !ok {
@@ -775,9 +1028,18 @@ func (mv manageVirtuals) end(d *Dir) {
 				// virtually added so leave virtual item
 			default:
 				// otherwise delete it
+				if collectPrune {
+					if victim := collectPruneVictim(d.items[name]); victim != nil {
+						victims = append(victims, victim)
+					}
+				}
 				delete(d.items, name)
+				deleted = true
 			}
 		}
+	}
+	if deleted {
+		d._bumpGeneration()
 	}
 	// delete unused d.virtual~s
 	for name, virtualState := range d.virtual {
@@ -790,9 +1052,10 @@ func (mv manageVirtuals) end(d *Dir) {
 			}
 		}
 	}
+	return victims
 }
 
-func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtree.DirTree, when time.Time) (err error) {
+func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtree.DirTree, when time.Time, collectPrune, collectContentInvalidation bool) (victims []Node, contentInvalidations []contentInvalidationCheck, err error) {
 	entryName := path.Base(entry.Remote())
 	if d.vfs.Opt.Links {
 		entryName, _ = strings.CutSuffix(entryName, fs.LinkSuffix)
@@ -800,14 +1063,15 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 	// Check after removing the suffix so "...rclonelink" can't
 	// become an entry called ".."
 	if entryName == "" || entryName == "." || entryName == ".." {
-		return nil
+		return nil, nil, nil
 	}
 
 	if mv != nil && mv.add(d, entryName) {
-		return nil
+		return nil, nil, nil
 	}
 
 	node := d.items[entryName]
+	oldNode := node
 
 	switch item := entry.(type) {
 
@@ -815,7 +1079,13 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 		obj := item
 		// Reuse old file value if it exists
 		if file, ok := node.(*File); node != nil && ok {
-			file.setObjectNoUpdate(obj)
+			contentInvalidation := file.setObjectNoUpdate(obj)
+			if contentInvalidation.wasLink != contentInvalidation.isLink {
+				d._bumpGeneration()
+			}
+			if collectContentInvalidation && (contentInvalidation.wasLink || contentInvalidation.isLink) {
+				contentInvalidations = append(contentInvalidations, contentInvalidation)
+			}
 		} else {
 			node = newFile(d, d.path, obj, entryName)
 		}
@@ -836,7 +1106,7 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 		dir.resetStatRead(true)
 
 		if dirTree != nil {
-			err = dir._readDirFromDirTree(dirTree, when)
+			victims, contentInvalidations, err = dir._readDirFromDirTree(dirTree, when, collectPrune, collectContentInvalidation)
 			if err != nil {
 				dir.read = time.Time{}
 			} else {
@@ -847,28 +1117,34 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 
 		dir.mu.Unlock()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 
 	default:
-		return fmt.Errorf("unknown type: %T", item)
+		return nil, nil, fmt.Errorf("unknown type: %T", item)
 	}
 
+	if node != oldNode {
+		d._bumpGeneration()
+	}
 	d.items[entryName] = node
-	return nil
+	return victims, contentInvalidations, nil
 }
 
 // update d.items and if dirTree is not nil update each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
-func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time) error {
+func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time, collectPrune, collectContentInvalidation bool) (victims []Node, contentInvalidations []contentInvalidationCheck, err error) {
 	mv := d._newManageVirtuals()
 	for _, entry := range entries {
-		if err := d._processEntry(entry, mv, dirTree, when); err != nil {
-			return fmt.Errorf("%s: processing entry: %s: %v", d.path, path.Base(entry.Remote()), err)
+		entryVictims, entryContentInvalidations, err := d._processEntry(entry, mv, dirTree, when, collectPrune, collectContentInvalidation)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: processing entry: %s: %v", d.path, path.Base(entry.Remote()), err)
 		}
+		victims = append(victims, entryVictims...)
+		contentInvalidations = append(contentInvalidations, entryContentInvalidations...)
 	}
-	mv.end(d)
-	return nil
+	victims = append(victims, mv.end(d, collectPrune)...)
+	return victims, contentInvalidations, nil
 }
 
 // readDirTree forces a refresh of the complete directory tree
@@ -882,17 +1158,38 @@ func (d *Dir) readDirTree() error {
 	if err != nil {
 		return err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.read = time.Time{}
-	d.resetStatRead(false)
-	err = d._readDirFromDirTree(dt, when)
+	pruners := d.vfs.pruners()
+	collectPrune := len(pruners) != 0
+	contentInvalidators := d.vfs.contentInvalidators()
+	collectContentInvalidation := len(contentInvalidators) != 0
+	var victims []Node
+	var contentInvalidations []contentInvalidationCheck
+	err = func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+
+		d.read = time.Time{}
+		d.resetStatRead(false)
+		victims, contentInvalidations, err = d._readDirFromDirTree(dt, when, collectPrune, collectContentInvalidation)
+		if err != nil {
+			return err
+		}
+		fs.Debugf(d.path, "Reading directory tree done in %s", time.Since(when))
+		d.read = when
+		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+		return nil
+	}()
 	if err != nil {
 		return err
 	}
-	fs.Debugf(d.path, "Reading directory tree done in %s", time.Since(when))
-	d.read = when
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+
+	invalidateChangedContent(contentInvalidators, contentInvalidations)
+	if len(victims) > 0 {
+		for _, pruner := range pruners {
+			pruner.PruneInodes(victims)
+		}
+	}
+
 	return nil
 }
 
@@ -984,7 +1281,10 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 	if cached {
 		age := when.Sub(statTime)
 		stale := age > time.Duration(d.vfs.Opt.DirCacheTime)
-		if !stale {
+		// A fresh statRead entry is only trustworthy while its item is still
+		// present; if the item is gone, the timestamp is stale positive state
+		// and we must re-stat rather than report a false miss.
+		if _, present := d.items[leaf]; !stale && present {
 			d.mu.RUnlock()
 			return true, false
 		}
@@ -1040,42 +1340,53 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 
 	when = time.Now()
 
+	contentInvalidators := d.vfs.contentInvalidators()
+	collectContentInvalidation := len(contentInvalidators) != 0
+	var contentInvalidations []contentInvalidationCheck
+
 	// Atomic state update
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	ok = func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
 
-	// Double-check staleness to prevent duplicate work
-	if _, stale := d._age(when); !stale {
-		return true, false
-	}
+		// Double-check staleness to prevent duplicate work
+		if _, stale := d._age(when); !stale {
+			return true
+		}
 
-	entryName := path.Base(entry.Remote())
+		entryName := path.Base(entry.Remote())
 
-	// Double-check stat time for both requested and actual names
-	checkNames := []string{leaf}
-	if entryName != leaf {
-		checkNames = append(checkNames, entryName)
-	}
-	for _, name := range checkNames {
-		if statTime, ok := d.statRead[name]; ok {
-			age := when.Sub(statTime)
-			stale := age > time.Duration(vfsOptDirCacheTime)
-			if !stale {
-				return true, false
+		// Double-check stat time for both requested and actual names
+		checkNames := []string{leaf}
+		if entryName != leaf {
+			checkNames = append(checkNames, entryName)
+		}
+		for _, name := range checkNames {
+			if statTime, ok := d.statRead[name]; ok {
+				age := when.Sub(statTime)
+				stale := age > time.Duration(vfsOptDirCacheTime)
+				if _, present := d.items[name]; !stale && present {
+					return true
+				}
 			}
 		}
-	}
 
-	if err = d._processEntry(entry, nil, nil, when); err != nil {
-		fs.Errorf(dirPath, "processing entry: %q: %v", entryName, err)
+		if _, contentInvalidations, err = d._processEntry(entry, nil, nil, when, false, collectContentInvalidation); err != nil {
+			fs.Errorf(dirPath, "processing entry: %q: %v", entryName, err)
+			return false
+		}
+
+		// Update the stat time only if the entry has been added
+		if _, ok := d.items[entryName]; ok {
+			d.statRead[entryName] = when
+		}
+		return true
+	}()
+	if !ok {
 		return false, false
 	}
 
-	// Update the stat time only if the entry has been added
-	if _, ok := d.items[entryName]; ok {
-		d.statRead[entryName] = when
-	}
-
+	invalidateChangedContent(contentInvalidators, contentInvalidations)
 	return true, false
 }
 
@@ -1224,6 +1535,24 @@ func (d *Dir) cachedNode(relativePath string) Node {
 	return node
 }
 
+// cachedDirOrAncestor returns the deepest cached directory on relativePath
+func (d *Dir) cachedDirOrAncestor(relativePath string) *Dir {
+	dir := d
+	for _, s := range strings.Split(strings.Trim(relativePath, "/"), "/") {
+		if s == "" {
+			continue
+		}
+		dir.mu.RLock()
+		child, ok := dir.items[s].(*Dir)
+		dir.mu.RUnlock()
+		if !ok {
+			break
+		}
+		dir = child
+	}
+	return dir
+}
+
 // Stat looks up a specific entry in the receiver.
 //
 // Stat should return a Node corresponding to the entry.  If the
@@ -1350,7 +1679,7 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 		return nil, err
 	}
 	// fs.Debugf(path, "Dir.Mkdir")
-	var fsDir *fs.Dir
+	var fsDir fs.Directory
 	if do := d.Fs().Features().MkdirMetadata; do != nil && !d.vfs.Opt.SkipMetadata {
 		fsDirectory, err := do(d.vfs.ctx, path, fs.Metadata{
 			"uid":  fmt.Sprintf("%d", d.vfs.Opt.UID),
@@ -1361,7 +1690,7 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 			fs.Errorf(d, "Dir.Mkdir failed to create directory with metadata: %v", err)
 			return nil, err
 		}
-		fsDir = fs.NewDirCopy(d.vfs.ctx, fsDirectory)
+		fsDir = fsDirectory
 	} else {
 		err = d.Fs().Mkdir(d.vfs.ctx, path)
 		if err != nil {
@@ -1371,6 +1700,11 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 		fsDir = fs.NewDir(path, time.Now())
 	}
 	dir := newDir(d.vfs, d.f, d, fsDir)
+	if d.vfs.entryIdentity(fsDir) == 0 {
+		// A path-only number would be shared with a directory renamed away
+		// from path, so use a temporary one until a listing rebuilds the node.
+		dir.inode = inodePrefix("").inode(path, inodeKindDir, createdInodeCount.Add(1))
+	}
 	d.addObject(dir)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to set modtime on parent dir: %v", err)
@@ -1571,12 +1905,33 @@ func (d *Dir) Truncate(size int64) error {
 	return ENOSYS
 }
 
-// MapReadDir applies a conversion function to all nodes returned from a readdir of the directory
-// and returns a slice of results
-func MapReadDir[T any](d *Dir, convertNode func(Node) (T, error), existingItemCount int) (items []T, err error) {
+// Generation returns the listing generation of the directory after
+// bringing the listing up to date as ReadDirAll does.
+//
+// The generation is unique within the VFS. It changes when a name is
+// added or removed, when the node behind a name changes, or when a
+// name's file type changes. Size and modification time changes do not
+// change it.
+func (d *Dir) Generation() (uint64, error) {
+	err := d._readDir()
+	if err != nil {
+		return 0, err
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.generation, nil
+}
+
+// MapReadDirGeneration applies a conversion function to all nodes
+// returned from a readdir of the directory and returns a slice of
+// results with the listing generation they were read at.
+//
+// leaf is the published name. It can differ from node.Name() while a
+// rename is in progress or after a failed rename.
+func MapReadDirGeneration[T any](d *Dir, convert func(leaf string, node Node) (T, error), existingItemCount int) (items []T, generation uint64, err error) {
 	err = d._readDir()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	d.mu.Lock()
@@ -1584,13 +1939,20 @@ func MapReadDir[T any](d *Dir, convertNode func(Node) (T, error), existingItemCo
 
 	items = make([]T, existingItemCount, existingItemCount+len(d.items))
 
-	for _, item := range d.items {
-		itemT, err := convertNode(item)
+	for leaf, item := range d.items {
+		itemT, err := convert(leaf, item)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		items = append(items, itemT)
 	}
 
-	return items, nil
+	return items, d.generation, nil
+}
+
+// MapReadDir applies a conversion function to all nodes returned from a readdir of the directory
+// and returns a slice of results
+func MapReadDir[T any](d *Dir, convertNode func(Node) (T, error), existingItemCount int) (items []T, err error) {
+	items, _, err = MapReadDirGeneration(d, func(_ string, n Node) (T, error) { return convertNode(n) }, existingItemCount)
+	return items, err
 }

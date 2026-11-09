@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,7 +19,9 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/filter"
+	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -159,6 +163,168 @@ func TestDirForgetAll(t *testing.T) {
 	assert.Equal(t, 0, len(root.items))
 	assert.Equal(t, 0, len(dir.items))
 	assert.True(t, root.read.IsZero())
+}
+
+func requireDirFile(t *testing.T, dir *Dir, leaf string) *File {
+	t.Helper()
+
+	node, err := dir.Stat(leaf)
+	require.NoError(t, err)
+	file, ok := node.(*File)
+	require.True(t, ok, "node %q is %T", leaf, node)
+	return file
+}
+
+func TestDirForgetAllInvokesPruner(t *testing.T) {
+	r, vfs, dir, file1 := dirCreate(t)
+
+	activeItem := r.WriteObject(context.Background(), "dir/active", "active contents", t2)
+	idleItem := r.WriteObject(context.Background(), "dir/idle", "idle contents", t3)
+	r.CheckRemoteItems(t, file1, activeItem, idleItem)
+
+	_, err := dir.ReadDirAll()
+	require.NoError(t, err)
+
+	regular := requireDirFile(t, dir, "file1")
+	idle := requireDirFile(t, dir, "idle")
+
+	active := requireDirFile(t, dir, "active")
+	fd, err := active.Open(os.O_WRONLY)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, fd.Close())
+	})
+	require.Positive(t, active.activeWriters())
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	owner1, owner2 := new(int), new(int)
+	require.Nil(t, regular.Sys())
+	require.Nil(t, regular.Aux(owner1))
+	require.Nil(t, idle.Sys())
+	require.Nil(t, idle.Aux(owner2))
+	require.Nil(t, dir.Sys())
+	require.Nil(t, dir.Aux(owner1))
+
+	pruner1, pruner2 := &recordingPruner{}, &recordingPruner{}
+	vfs.SetPruner(owner1, pruner1)
+	vfs.SetPruner(owner2, pruner2)
+
+	root.ForgetAll()
+
+	calls := pruner1.callsSnapshot()
+	require.Equal(t, calls, pruner2.callsSnapshot())
+	require.Len(t, calls, 2)
+	require.ElementsMatch(t, []Node{regular, idle}, calls[0])
+	assert.NotContains(t, calls[0], active)
+	require.Equal(t, []Node{dir}, calls[1])
+}
+
+func TestDirReadDirPrunesRemovedCachedEntries(t *testing.T) {
+	r, vfs, dir, file1 := dirCreate(t)
+
+	_, err := dir.ReadDirAll()
+	require.NoError(t, err)
+
+	dropped := requireDirFile(t, dir, "file1")
+
+	owner1, owner2 := new(int), new(int)
+	require.Nil(t, dropped.Sys())
+	require.Nil(t, dropped.Aux(owner1))
+
+	pruner1, pruner2 := &recordingPruner{}, &recordingPruner{}
+	vfs.SetPruner(owner1, pruner1)
+	vfs.SetPruner(owner2, pruner2)
+
+	obj, err := r.Fremote.NewObject(context.Background(), file1.Path)
+	require.NoError(t, err)
+	require.NoError(t, obj.Remove(context.Background()))
+
+	require.NoError(t, dir.readDir())
+
+	calls := pruner1.callsSnapshot()
+	require.Equal(t, calls, pruner2.callsSnapshot())
+	require.Len(t, calls, 1, "expected one prune call for dropped prunable node, got %d", len(calls))
+	require.Len(t, calls[0], 1, "expected one prune victim for dropped prunable node, got %d", len(calls[0]))
+	assert.Same(t, dropped, calls[0][0], "expected refresh removal to prune the dropped cached node")
+	assert.Equal(t, "dir/file1", calls[0][0].Path())
+}
+
+func TestDirReadDirInvalidatesChangedSymlinkContent(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		nextTarget       string
+		nextModTime      time.Time
+		wantInvalidation bool
+	}{
+		{name: "changed", nextTarget: "target-2", nextModTime: t2, wantInvalidation: true},
+		{name: "unchanged", nextTarget: "target-1", nextModTime: t1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := vfscommon.Opt
+			opt.Links = true
+			opt.FastFingerprint = true
+			r, vfs := newTestVFSOpt(t, &opt)
+
+			r.WriteObject(context.Background(), "dir/link"+fs.LinkSuffix, "target-1", t1)
+			node, err := vfs.Stat("dir")
+			require.NoError(t, err)
+			dir := node.(*Dir)
+			_, err = dir.ReadDirAll()
+			require.NoError(t, err)
+
+			link := requireDirFile(t, dir, "link")
+			require.True(t, link.IsSymlink())
+
+			owner1, owner2 := new(int), new(int)
+			invalidator1, invalidator2 := &recordingContentInvalidator{}, &recordingContentInvalidator{}
+			vfs.SetContentInvalidator(owner1, invalidator1)
+			vfs.SetContentInvalidator(owner2, invalidator2)
+			r.WriteObject(context.Background(), "dir/link"+fs.LinkSuffix, tc.nextTarget, tc.nextModTime)
+
+			require.NoError(t, dir.readDir())
+
+			calls := invalidator1.callsSnapshot()
+			require.Equal(t, calls, invalidator2.callsSnapshot())
+			if tc.wantInvalidation {
+				require.Equal(t, []*File{link}, calls)
+			} else {
+				require.Empty(t, calls)
+			}
+
+			vfs.SetContentInvalidator(owner1, nil)
+			r.WriteObject(context.Background(), "dir/link"+fs.LinkSuffix, "target-3", t3)
+			require.NoError(t, dir.readDir())
+
+			require.Equal(t, calls, invalidator1.callsSnapshot())
+			require.Equal(t, append(calls, link), invalidator2.callsSnapshot())
+		})
+	}
+}
+
+func TestDirForgetAllSkipsPrunerWhenVirtual(t *testing.T) {
+	_, vfs, dir, _ := dirCreate(t)
+
+	dir.AddVirtual("virtualFile", 17, false)
+	require.True(t, dir.cleanupTimer.Stop())
+
+	pruner := &recordingPruner{}
+	vfs.SetPruner(new(int), pruner)
+
+	hasVirtual := dir.ForgetAll()
+	assert.True(t, hasVirtual)
+
+	assert.Empty(t, pruner.callsSnapshot())
+
+	dir.mu.RLock()
+	_, found := dir.items["virtualFile"]
+	itemCount := len(dir.items)
+	dir.mu.RUnlock()
+	assert.True(t, found)
+	assert.Positive(t, itemCount)
+
+	assert.True(t, dir.cleanupTimer.Stop())
 }
 
 func TestDirForgetPath(t *testing.T) {
@@ -1039,10 +1205,757 @@ func TestDirModTimeRace(t *testing.T) {
 	for range 2000 {
 		entries := fs.DirEntries{fs.NewDir("dir", time.Now())}
 		root.mu.Lock()
-		err := root._readDirFromEntries(entries, nil, time.Now())
+		_, _, err := root._readDirFromEntries(entries, nil, time.Now(), false, false)
 		root.mu.Unlock()
 		require.NoError(t, err)
 	}
 	close(stop)
 	wg.Wait()
+}
+
+type linksTestStater struct {
+	fs.Fs
+	calls int
+}
+
+func (f *linksTestStater) Stat(ctx context.Context, dir, leaf string) (fs.DirEntry, error) {
+	f.calls++
+	return f.Fs.(fs.Stater).Stat(ctx, dir, leaf)
+}
+
+func TestDirLinksInvalidNameStat(t *testing.T) {
+	for _, leaf := range []string{fs.LinkSuffix, "." + fs.LinkSuffix, ".." + fs.LinkSuffix} {
+		t.Run(leaf, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			if _, ok := r.Fremote.(fs.Stater); !ok {
+				t.Skip("backend does not implement fs.Stater")
+			}
+			r.WriteObject(context.Background(), leaf, "target", t1)
+			wrapped := &linksTestStater{Fs: r.Fremote}
+			opt := vfscommon.Opt
+			opt.Links = true
+			v := New(context.Background(), wrapped, &opt)
+			t.Cleanup(func() { cleanupVFS(t, v) })
+			root, err := v.Root()
+			require.NoError(t, err)
+			assert.True(t, root._stat(leaf))
+			assert.Equal(t, 1, wrapped.calls)
+			root.mu.RLock()
+			assert.Empty(t, root.items, "invalid translated names must not enter the directory cache")
+			assert.True(t, root.read.IsZero(), "single-file stat must not list the directory")
+			root.mu.RUnlock()
+		})
+	}
+}
+
+// peekDirGeneration returns the generation of dir without listing it
+func peekDirGeneration(dir *Dir) uint64 {
+	dir.mu.RLock()
+	defer dir.mu.RUnlock()
+	return dir.generation
+}
+
+// skipIfNoRename skips the test if the remote can't rename files
+func skipIfNoRename(t *testing.T, r *fstest.Run) {
+	t.Helper()
+	features := r.Fremote.Features()
+	if features.Move == nil && features.Copy == nil {
+		t.Skip("can't rename files")
+	}
+}
+
+// requireDirGenerationChanged runs f and checks it changes the generation of dir
+func requireDirGenerationChanged(t *testing.T, dir *Dir, what string, f func()) {
+	t.Helper()
+	before := peekDirGeneration(dir)
+	f()
+	require.NotEqual(t, before, peekDirGeneration(dir), "generation should change: %s", what)
+}
+
+// requireDirGenerationUnchanged runs f and checks it leaves the generation of dir alone
+func requireDirGenerationUnchanged(t *testing.T, dir *Dir, what string, f func()) {
+	t.Helper()
+	before := peekDirGeneration(dir)
+	f()
+	require.Equal(t, before, peekDirGeneration(dir), "generation should not change: %s", what)
+}
+
+func TestDirGenerationStable(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+
+	g1, err := dir.Generation()
+	require.NoError(t, err)
+	g2, err := dir.Generation()
+	require.NoError(t, err)
+	assert.Equal(t, g1, g2)
+
+	require.NoError(t, dir.readDir())
+	g3, err := dir.Generation()
+	require.NoError(t, err)
+	assert.Equal(t, g1, g3)
+
+	names, g4, err := MapReadDirGeneration(dir, func(leaf string, _ Node) (string, error) { return leaf, nil }, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file1"}, names)
+	assert.Equal(t, g3, g4)
+}
+
+func TestDirGenerationVirtual(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+	require.NoError(t, dir.readDir())
+
+	requireDirGenerationChanged(t, dir, "AddVirtual of a new name", func() {
+		dir.AddVirtual("new", 1, false)
+	})
+	requireDirGenerationUnchanged(t, dir, "AddVirtual of an existing name", func() {
+		dir.AddVirtual("new", 1, false)
+	})
+	requireDirGenerationChanged(t, dir, "DelVirtual of a present name", func() {
+		dir.DelVirtual("new")
+	})
+	dir.mu.RLock()
+	node := dir.items["file1"]
+	dir.mu.RUnlock()
+	require.NotNil(t, node)
+	requireDirGenerationUnchanged(t, dir, "addObject of the node already stored", func() {
+		dir.addObject(node)
+	})
+}
+
+func TestDirGenerationLinkFlip(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.Links = true
+	r, vfs := newTestVFSOpt(t, &opt)
+	ctx := context.Background()
+
+	r.WriteObject(ctx, "dir/x"+fs.LinkSuffix, "target", t1)
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	require.NoError(t, dir.readDir())
+
+	// Replace the link with a regular file of the same name
+	obj, err := r.Fremote.NewObject(ctx, "dir/x"+fs.LinkSuffix)
+	require.NoError(t, err)
+	require.NoError(t, obj.Remove(ctx))
+	r.WriteObject(ctx, "dir/x", "regular", t1)
+	requireDirGenerationChanged(t, dir, "link replaced by a regular file", func() {
+		require.NoError(t, dir.readDir())
+	})
+
+	// Overwrite the regular file with a new size
+	r.WriteObject(ctx, "dir/x", "regular with a new size", t2)
+	requireDirGenerationUnchanged(t, dir, "same name, same type, new size", func() {
+		require.NoError(t, dir.readDir())
+	})
+}
+
+func TestDirGenerationRename(t *testing.T) {
+	r, vfs, dir, _ := dirCreate(t)
+	skipIfNoRename(t, r)
+	ctx := context.Background()
+
+	r.WriteObject(ctx, "dir/file3", "file3 contents!", t1)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	dir2, err := root.Mkdir("dir2")
+	require.NoError(t, err)
+	require.NoError(t, dir.readDir())
+	require.NoError(t, dir2.readDir())
+
+	dirBefore, dir2Before := peekDirGeneration(dir), peekDirGeneration(dir2)
+	require.NoError(t, dir.Rename("file1", "file2", dir2))
+	require.NotEqual(t, dirBefore, peekDirGeneration(dir), "source parent should change")
+	require.NotEqual(t, dir2Before, peekDirGeneration(dir2), "destination parent should change")
+
+	// Rename onto an existing name
+	dirBefore, dir2Before = peekDirGeneration(dir), peekDirGeneration(dir2)
+	require.NoError(t, dir.Rename("file3", "file2", dir2))
+	require.NotEqual(t, dirBefore, peekDirGeneration(dir), "source parent should change")
+	require.NotEqual(t, dir2Before, peekDirGeneration(dir2), "destination should change when a name is replaced")
+}
+
+func TestDirGenerationForgetAll(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+	require.NoError(t, dir.readDir())
+	require.NotEmpty(t, dir.items)
+
+	requireDirGenerationChanged(t, dir, "ForgetAll with items", func() {
+		dir.ForgetAll()
+	})
+	assert.Empty(t, dir.items)
+
+	// With a virtual entry nothing is cleared
+	require.NoError(t, dir.readDir())
+	dir.AddVirtual("virtual", 1, false)
+	requireDirGenerationUnchanged(t, dir, "ForgetAll with a virtual entry", func() {
+		dir.ForgetAll()
+	})
+	assert.Len(t, dir.items, 2)
+}
+
+func TestDirGenerationRemoved(t *testing.T) {
+	r, _, dir, _ := dirCreate(t)
+	ctx := context.Background()
+	r.WriteObject(ctx, "dir/file2", "file2 contents", t1)
+	require.NoError(t, dir.readDir())
+
+	obj, err := r.Fremote.NewObject(ctx, "dir/file1")
+	require.NoError(t, err)
+	require.NoError(t, obj.Remove(ctx))
+	requireDirGenerationChanged(t, dir, "object removed from the backend", func() {
+		require.NoError(t, dir.readDir())
+	})
+}
+
+func TestDirGenerationStat(t *testing.T) {
+	r, _, dir, _ := dirCreate(t)
+	if _, ok := r.Fremote.(fs.Stater); !ok {
+		t.Skip("backend does not implement fs.Stater")
+	}
+	ctx := context.Background()
+
+	// The directory is stale so a stat goes to the backend
+	r.WriteObject(ctx, "dir/new", "new contents", t1)
+	requireDirGenerationChanged(t, dir, "Stat of a name written to the backend", func() {
+		_, err := dir.Stat("new")
+		require.NoError(t, err)
+	})
+
+	// List the directory, make it stale again, and stat a missing name
+	require.NoError(t, dir.readDir())
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+	requireDirGenerationUnchanged(t, dir, "Stat of a name absent from the backend", func() {
+		_, err := dir.Stat("absent")
+		assert.Equal(t, ENOENT, err)
+	})
+}
+
+func TestDirGenerationRebuiltDir(t *testing.T) {
+	_, vfs, dir, _ := dirCreate(t)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	before := peekDirGeneration(dir)
+
+	root.ForgetAll()
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	rebuilt := node.(*Dir)
+	require.NotSame(t, dir, rebuilt)
+	assert.NotEqual(t, before, peekDirGeneration(rebuilt), "a rebuilt Dir should not repeat a generation")
+}
+
+// A rename writes f.leaf before the backend move. The published name
+// is the map key, so a listing must not show it, and it must not
+// change the generation.
+func TestDirGenerationRenameInProgress(t *testing.T) {
+	r, vfs := newTestVFS(t)
+	ctx := context.Background()
+	r.WriteObject(ctx, "dir/a", "a contents", t1)
+	r.WriteObject(ctx, "dir/m", "m contents", t1)
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	require.NoError(t, dir.readDir())
+
+	leaves := func(convert func(leaf string, node Node) (string, error)) ([]string, uint64) {
+		t.Helper()
+		names, generation, err := MapReadDirGeneration(dir, convert, 0)
+		require.NoError(t, err)
+		slices.Sort(names)
+		return names, generation
+	}
+	byKey := func(leaf string, _ Node) (string, error) { return leaf, nil }
+
+	_, before := leaves(byKey)
+
+	dir.mu.RLock()
+	f := dir.items["a"].(*File)
+	dir.mu.RUnlock()
+	f.mu.Lock()
+	f.leaf = "z"
+	f.mu.Unlock()
+
+	names, after := leaves(byKey)
+	assert.Equal(t, []string{"a", "m"}, names)
+	assert.Equal(t, before, after)
+
+	byName, err := MapReadDir(dir, func(n Node) (string, error) { return n.Name(), nil }, 0)
+	require.NoError(t, err)
+	slices.Sort(byName)
+	assert.Equal(t, []string{"m", "z"}, byName)
+}
+
+func TestDirGenerationDelayedRename(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.Links = true
+	r, vfs := newTestVFSOpt(t, &opt)
+	skipIfNoRename(t, r)
+	ctx := context.Background()
+
+	r.WriteObject(ctx, "dir/file1", "file1 contents", t1)
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	require.NoError(t, dir.readDir())
+
+	// With the cache off the rename waits until the writer closes
+	fd, err := vfs.OpenFile("dir/x", os.O_WRONLY|os.O_CREATE, 0666)
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("x contents"))
+	require.NoError(t, err)
+	require.NoError(t, dir.Rename("x", "y"+fs.LinkSuffix, dir))
+
+	requireDirGenerationChanged(t, dir, "delayed rename to a link name runs on close", func() {
+		require.NoError(t, fd.Close())
+	})
+}
+
+func TestDirGenerationUploadLinkFlip(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.Links = true
+	opt.CacheMode = vfscommon.CacheModeWrites
+	opt.WriteBack = 0
+	r, vfs := newTestVFSOpt(t, &opt)
+	skipIfNoRename(t, r)
+	ctx := context.Background()
+
+	r.WriteObject(ctx, "dir/file1", "file1 contents", t1)
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	require.NoError(t, dir.readDir())
+
+	// With the write cache the rename runs at once, before any object exists
+	fd, err := vfs.OpenFile("dir/x", os.O_WRONLY|os.O_CREATE, 0666)
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("x contents"))
+	require.NoError(t, err)
+	require.NoError(t, dir.Rename("x", "y"+fs.LinkSuffix, dir))
+
+	requireDirGenerationChanged(t, dir, "upload of a link name sets the link flag", func() {
+		require.NoError(t, fd.Close())
+	})
+}
+
+// dirNames returns the names in the listing of dir.
+func dirNames(t *testing.T, dir *Dir) []string {
+	t.Helper()
+	items, err := dir.ReadDirAll()
+	require.NoError(t, err)
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		names = append(names, item.Name())
+	}
+	return names
+}
+
+// A per-directory forget of a directory with a pending write must make
+// its listing stale and keep the pending entry.
+func TestDirForgetPathPendingWrite(t *testing.T) {
+	r, v, dir, _ := dirCreate(t)
+	v.Opt.DirCacheTime = fs.Duration(time.Hour)
+	_, err := dir.ReadDirAll()
+	require.NoError(t, err)
+	dir.AddVirtual("pending", 17, false)
+	r.WriteObject(context.Background(), "dir/external", "new", time.Now())
+	root, err := v.Root()
+	require.NoError(t, err)
+
+	root.ForgetPath("dir", fs.EntryDirectory)
+
+	names := dirNames(t, dir)
+	require.Contains(t, names, "external", "forget kept a stale listing beside a pending write")
+	require.Contains(t, names, "pending")
+}
+
+// A forget below a path that is not cached must make the nearest cached
+// ancestor stale, as its listing can hide the new hierarchy.
+func TestDirForgetPathNewHierarchy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("NotCached", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "existing/file", "old", time.Now())
+		root := cNewRoot(t, r.Fremote, nil)
+		_, err := root.ReadDirAll()
+		require.NoError(t, err)
+		r.WriteObject(ctx, "links/batch/Title/file", "new", time.Now())
+
+		root.ForgetPath("links/batch/Title", fs.EntryDirectory)
+
+		require.Contains(t, dirNames(t, root), "links", "new hierarchy remains hidden behind a cached ancestor")
+	})
+
+	t.Run("ParentCached", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "a/b/file", "old", time.Now())
+		root := cNewRoot(t, r.Fremote, nil)
+		a, err := root.Stat("a")
+		require.NoError(t, err)
+		aDir := a.(*Dir)
+		b, err := aDir.Stat("b")
+		require.NoError(t, err)
+		bDir := b.(*Dir)
+		_, err = aDir.ReadDirAll()
+		require.NoError(t, err)
+		_, err = bDir.ReadDirAll()
+		require.NoError(t, err)
+		aDir.mu.RLock()
+		aRead := aDir.read
+		aDir.mu.RUnlock()
+		require.False(t, aRead.IsZero())
+
+		root.ForgetPath("a/b/c", fs.EntryDirectory)
+
+		bDir.mu.RLock()
+		bRead := bDir.read
+		bDir.mu.RUnlock()
+		aDir.mu.RLock()
+		aReadAfter := aDir.read
+		aDir.mu.RUnlock()
+		assert.True(t, bRead.IsZero(), "the cached parent is made stale")
+		assert.Equal(t, aRead, aReadAfter, "the ancestor above the cached parent is left alone")
+	})
+}
+
+// captureInfoLogs raises the log level to INFO, as fs.Infof logs nothing
+// at the default level, and returns a function that gives the log lines
+// written since. It restores the log level and output at the end of the
+// test.
+func captureInfoLogs(t *testing.T) (lines func() []string) {
+	var mu sync.Mutex
+	var captured []string
+	ci := fs.GetConfig(context.Background())
+	oldLevel := ci.LogLevel
+	ci.LogLevel = fs.LogLevelInfo
+	oldSlogLevel := log.Handler.SetLevel(slog.LevelInfo)
+	log.Handler.SetOutput(func(level slog.Level, text string) {
+		mu.Lock()
+		captured = append(captured, text)
+		mu.Unlock()
+	})
+	t.Cleanup(func() {
+		log.Handler.ResetOutput()
+		log.Handler.SetLevel(oldSlogLevel)
+		ci.LogLevel = oldLevel
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(captured)
+	}
+}
+
+// missLines returns the lines that report a directory cache miss.
+func missLines(lines []string) (out []string) {
+	for _, line := range lines {
+		if strings.Contains(line, "dir cache miss") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// ageDir moves the last read time of dir back by age.
+func ageDir(dir *Dir, age time.Duration) {
+	dir.mu.Lock()
+	dir.read = dir.read.Add(-age)
+	dir.mu.Unlock()
+}
+
+// expireDir makes the listing of dir older than --dir-cache-time.
+func expireDir(dir *Dir) {
+	ageDir(dir, time.Duration(dir.vfs.Opt.DirCacheTime)+time.Minute)
+}
+
+// newDirStatsVFS makes a VFS with --vfs-dir-cache-stats set (or not) and a
+// warm listing of "dir", which holds "file1".
+func newDirStatsVFS(t *testing.T, stats bool) (r *fstest.Run, v *VFS, dir *Dir) {
+	opt := vfscommon.Opt
+	opt.DirCacheStats = stats
+	r, v = newTestVFSOpt(t, &opt)
+	r.WriteObject(context.Background(), "dir/file1", "file1 contents", t1)
+	node, err := v.Stat("dir")
+	require.NoError(t, err)
+	dir = node.(*Dir)
+	_, err = dir.ReadDirAll()
+	require.NoError(t, err)
+	return r, v, dir
+}
+
+func requireDirCacheCounts(t *testing.T, v *VFS, keeps, misses uint64) {
+	t.Helper()
+	assert.Equal(t, keeps, v.dirKeeps.Load(), "keeps")
+	assert.Equal(t, misses, v.dirMisses.Load(), "misses")
+}
+
+func TestDirCacheStatsOff(t *testing.T) {
+	lines := captureInfoLogs(t)
+	r, v, dir := newDirStatsVFS(t, false)
+	r.WriteObject(context.Background(), "dir/new", "new", t1)
+	expireDir(dir)
+
+	assert.Contains(t, dirNames(t, dir), "new")
+
+	_, found := v.Stats()["dirCache"]
+	assert.False(t, found, "vfs/stats has no dirCache key")
+	assert.Empty(t, missLines(lines()))
+}
+
+// gateListFs holds a List call after it has read the backend, so a
+// forget can land while _readDir is unlocked.
+type gateListFs struct {
+	fs.Fs
+	listed  chan struct{}
+	release chan struct{}
+	armed   bool
+}
+
+func (f *gateListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := f.Fs.List(ctx, dir)
+	if f.armed && dir == "dir" {
+		f.armed = false
+		close(f.listed)
+		<-f.release
+	}
+	return entries, err
+}
+
+func TestDirCacheStatsMissKeep(t *testing.T) {
+	t.Run("Miss", func(t *testing.T) {
+		lines := captureInfoLogs(t)
+		r, v, dir := newDirStatsVFS(t, true)
+		requireDirCacheCounts(t, v, 0, 0)
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+		expireDir(dir)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+
+		requireDirCacheCounts(t, v, 0, 1)
+		miss := missLines(lines())
+		require.Len(t, miss, 1)
+		assert.Contains(t, miss[0], "dir: dir cache miss: listing changed after")
+	})
+
+	t.Run("Keep", func(t *testing.T) {
+		lines := captureInfoLogs(t)
+		_, v, dir := newDirStatsVFS(t, true)
+		expireDir(dir)
+
+		assert.Equal(t, []string{"file1"}, dirNames(t, dir))
+
+		requireDirCacheCounts(t, v, 1, 0)
+		assert.Empty(t, missLines(lines()))
+	})
+
+	t.Run("Forget", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+		root, err := v.Root()
+		require.NoError(t, err)
+
+		root.ForgetPath("dir", fs.EntryDirectory)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+		requireDirCacheCounts(t, v, 0, 0)
+	})
+
+	t.Run("Stats", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+		expireDir(dir)
+		_ = dirNames(t, dir)
+		expireDir(dir)
+		_ = dirNames(t, dir)
+
+		dirCache, ok := v.Stats()["dirCache"].(rc.Params)
+		require.True(t, ok, "vfs/stats has a dirCache object")
+		assert.Equal(t, rc.Params{"keeps": uint64(1), "misses": uint64(1)}, dirCache)
+	})
+
+	// A forget that lands while the re-list reads the backend leaves
+	// neither a miss nor a keep.
+	t.Run("ForgetDuringRelist", func(t *testing.T) {
+		lines := captureInfoLogs(t)
+		r := fstest.NewRun(t)
+		ctx := context.Background()
+		r.WriteObject(ctx, "dir/old", "old", t1)
+		w := &gateListFs{Fs: r.Fremote, listed: make(chan struct{}), release: make(chan struct{})}
+		root := cNewRoot(t, w, func(ctx context.Context, ci *fs.ConfigInfo, opt *vfscommon.Options) context.Context {
+			opt.DirCacheStats = true
+			return ctx
+		})
+		node, err := root.Stat("dir")
+		require.NoError(t, err)
+		dir := node.(*Dir)
+		_ = dirNames(t, dir)
+		expireDir(dir)
+
+		w.armed = true
+		done := make(chan error, 1)
+		go func() { _, err := dir.ReadDirAll(); done <- err }()
+		<-w.listed
+		r.WriteObject(ctx, "dir/new", "new", t1)
+		root.ForgetPath("dir", fs.EntryDirectory)
+		close(w.release)
+		require.NoError(t, <-done)
+
+		requireDirCacheCounts(t, root.vfs, 0, 0)
+		assert.Empty(t, missLines(lines()))
+	})
+}
+
+func TestDirCacheStatsAfterCleanup(t *testing.T) {
+	// cleanup ages dir by age, then runs the cleanup timer's function
+	cleanup := func(dir *Dir, age time.Duration) {
+		ageDir(dir, age)
+		dir.cacheCleanup()
+	}
+	ttlAge := func(dir *Dir) time.Duration { return time.Duration(dir.vfs.Opt.DirCacheTime) + time.Minute }
+
+	t.Run("Miss", func(t *testing.T) {
+		lines := captureInfoLogs(t)
+		r, v, dir := newDirStatsVFS(t, true)
+		cleanup(dir, ttlAge(dir))
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+
+		requireDirCacheCounts(t, v, 0, 1)
+		miss := missLines(lines())
+		require.Len(t, miss, 1)
+		assert.Contains(t, miss[0], "dir: dir cache miss: listing changed after")
+	})
+
+	t.Run("Keep", func(t *testing.T) {
+		_, v, dir := newDirStatsVFS(t, true)
+		cleanup(dir, ttlAge(dir))
+
+		assert.Equal(t, []string{"file1"}, dirNames(t, dir))
+
+		requireDirCacheCounts(t, v, 1, 0)
+	})
+
+	t.Run("Forget", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		cleanup(dir, ttlAge(dir))
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+		root, err := v.Root()
+		require.NoError(t, err)
+
+		root.ForgetPath("dir", fs.EntryDirectory)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+		requireDirCacheCounts(t, v, 0, 0)
+	})
+
+	t.Run("OlderThanWindow", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		cleanup(dir, dirCacheStatsWindow+time.Minute)
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+
+		requireDirCacheCounts(t, v, 0, 0)
+	})
+
+	// The first cleanup sweeps, so a record that ages past the window
+	// afterwards is still there and only the window check ignores it.
+	t.Run("RecordOlderThanWindow", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		cleanup(dir, ttlAge(dir))
+		v.dirStatsMu.Lock()
+		record, found := v.dirStatsRecords["dir"]
+		require.True(t, found, "the cleanup left a record")
+		record.read = record.read.Add(-dirCacheStatsWindow)
+		v.dirStatsRecords["dir"] = record
+		v.dirStatsMu.Unlock()
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+
+		requireDirCacheCounts(t, v, 0, 0)
+	})
+
+	// A listing already older than the window is not recorded, even when the
+	// sweep that would drop it has run recently.
+	t.Run("NotRecordedOlderThanWindow", func(t *testing.T) {
+		_, v, dir := newDirStatsVFS(t, true)
+		v.dirStatsMu.Lock()
+		v.dirStatsSwept = time.Now()
+		v.dirStatsMu.Unlock()
+
+		cleanup(dir, dirCacheStatsWindow+time.Minute)
+
+		v.dirStatsMu.Lock()
+		defer v.dirStatsMu.Unlock()
+		assert.Empty(t, v.dirStatsRecords)
+	})
+
+	// The sweep drops the records older than the window and keeps the rest.
+	t.Run("Sweep", func(t *testing.T) {
+		_, v, dir := newDirStatsVFS(t, true)
+		now := time.Now()
+		v.dirStatsMu.Lock()
+		v.dirStatsRecords = map[string]dirStatsRecord{
+			"old":    {read: now.Add(-dirCacheStatsWindow - time.Minute)},
+			"recent": {read: now},
+		}
+		v.dirStatsMu.Unlock()
+
+		cleanup(dir, ttlAge(dir))
+
+		v.dirStatsMu.Lock()
+		defer v.dirStatsMu.Unlock()
+		assert.NotContains(t, v.dirStatsRecords, "old")
+		assert.Contains(t, v.dirStatsRecords, "recent")
+		assert.Contains(t, v.dirStatsRecords, "dir")
+	})
+
+	t.Run("Children", func(t *testing.T) {
+		r, v, dir := newDirStatsVFS(t, true)
+		r.WriteObject(context.Background(), "dir/sub/file2", "file2 contents", t1)
+		root, err := v.Root()
+		require.NoError(t, err)
+		// A forget makes the next listing of dir see sub, and counts nothing
+		root.ForgetPath("dir", fs.EntryDirectory)
+		_ = dirNames(t, dir)
+		node, err := dir.Stat("sub")
+		require.NoError(t, err)
+		sub := node.(*Dir)
+		_ = dirNames(t, sub)
+		requireDirCacheCounts(t, v, 0, 0)
+
+		// Only dir is stale, but the cleanup drops sub with it
+		cleanup(dir, ttlAge(dir))
+		assert.Equal(t, []string{"file1", "sub"}, dirNames(t, dir))
+		node, err = dir.Stat("sub")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"file2"}, dirNames(t, node.(*Dir)))
+
+		requireDirCacheCounts(t, v, 2, 0)
+	})
+
+	t.Run("Off", func(t *testing.T) {
+		lines := captureInfoLogs(t)
+		r, v, dir := newDirStatsVFS(t, false)
+		cleanup(dir, ttlAge(dir))
+		r.WriteObject(context.Background(), "dir/new", "new", t1)
+
+		assert.Contains(t, dirNames(t, dir), "new")
+
+		requireDirCacheCounts(t, v, 0, 0)
+		assert.Empty(t, missLines(lines()))
+		assert.Nil(t, v.dirStatsRecords)
+	})
+}
+
+// A file replaced by a directory of the same name changes the listing sum.
+func TestListingSumEntryType(t *testing.T) {
+	asFile := listingSum(map[string]Node{"name": &File{}})
+	asDir := listingSum(map[string]Node{"name": &Dir{}})
+	assert.NotEqual(t, asFile, asDir)
 }
