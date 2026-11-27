@@ -1446,6 +1446,88 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 	}
 }
 
+// Stat returns the DirEntry for the given name
+//
+// It should return fs.ErrorNotImplemented if it can't return a DirEntry
+func (f *Fs) Stat(ctx context.Context, dir string, leaf string) (entry fs.DirEntry, err error) {
+	filter, useFilter := filter.GetConfig(ctx), filter.GetUseFilter(ctx)
+
+	var newRemote string
+
+	if useFilter {
+		newRemote = f.cleanRemote(dir, leaf)
+		if !filter.IncludeRemote(newRemote) {
+			return nil, fs.ErrorObjectNotFound
+		}
+	}
+
+	fsDirPath, err := f.localPath(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	leafPath := join.FilePathJoin(fsDirPath, leaf)
+	fi, fierr := os.Lstat(leafPath)
+	if fierr != nil {
+		return nil, fmt.Errorf("%q: fetching info about directory entry %q: %w", dir, leafPath, fierr)
+	}
+
+	name := fi.Name()
+	mode := fi.Mode()
+	newRemote = f.cleanRemote(dir, name)
+
+	// Follow symlinks if required
+	if f.opt.FollowSymlinks && (mode&os.ModeSymlink) != 0 {
+		localPath := join.FilePathJoin(fsDirPath, name)
+		fi, fierr = os.Stat(localPath)
+		// Quietly skip errors on excluded files and directories
+		if fierr != nil && useFilter && !filter.IncludeRemote(newRemote) {
+			return nil, fs.ErrorObjectNotFound
+		}
+
+		if fierr != nil {
+			return nil, fmt.Errorf("%q: following symlink for %q: %w", dir, leafPath, fierr)
+		}
+
+		mode = fi.Mode()
+	}
+
+	if fi.IsDir() {
+		// Ignore directories which are symlinks.  These are junction points under windows which
+		// are kind of a souped up symlink. Unix doesn't have directories which are symlinks.
+		if (mode&os.ModeSymlink) == 0 && f.dev == readDevice(fi, f.opt.OneFileSystem) {
+			d, err := f.newDirectory(newRemote, fi)
+			if err != nil {
+				return nil, err
+			}
+			return d, nil
+		}
+
+	} else {
+		// Check whether this link should be translated
+		if f.opt.TranslateSymlinks && fi.Mode()&os.ModeSymlink != 0 {
+			newRemote += fs.LinkSuffix
+		}
+
+		// Don't include non directory if not included
+		// we leave directory filtering to the layer above
+		if useFilter && !filter.IncludeRemote(newRemote) {
+			return nil, fs.ErrorObjectNotFound
+		}
+
+		fso, err := f.newObjectWithInfo(newRemote, fi)
+		if err != nil {
+			return nil, err
+		}
+
+		if fso.Storable() {
+			return fso, nil
+		}
+	}
+
+	return nil, fs.ErrorObjectNotFound
+}
+
 // ------------------------------------------------------------
 
 // Fs returns the parent Fs
@@ -1717,6 +1799,14 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return
 	}
+	// The path can be replaced after the lstat above, so take the size
+	// and modification time from the file just opened.
+	info, err := fd.Stat()
+	if err != nil {
+		_ = fd.Close()
+		return nil, err
+	}
+	o.setMetadata(info)
 	wrappedFd := readers.NewLimitedReadCloser(fd, limit)
 	if offset != 0 {
 		// seek the object
@@ -2039,13 +2129,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
-	// All successful so update the hashes
-	if hasher != nil {
-		o.fs.objectMetaMu.Lock()
-		o.hashes = hasher.Sums()
-		o.fs.objectMetaMu.Unlock()
-	}
-
 	// From this point on, the file exists. Ensure directory sync happens
 	// even if subsequent operations fail, so other clients can see the file.
 	defer func() {
@@ -2055,7 +2138,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}()
 
 	// Set the mtime
-	err = o.SetModTime(ctx, src.ModTime(ctx))
+	modTime := src.ModTime(ctx)
+	err = o.SetModTime(ctx, modTime)
 	if err != nil {
 		return err
 	}
@@ -2342,7 +2426,9 @@ var (
 	_ fs.OpenWriterAter  = &Fs{}
 	_ fs.DirSetModTimer  = &Fs{}
 	_ fs.MkdirMetadataer = &Fs{}
+	_ fs.Stater          = &Fs{}
 	_ fs.Object          = &Object{}
+	_ fs.ObjectRefresher = &Object{}
 	_ fs.Metadataer      = &Object{}
 	_ fs.SetMetadataer   = &Object{}
 	_ fs.Directory       = &Directory{}

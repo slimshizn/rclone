@@ -211,6 +211,23 @@ type SetMetadataer interface {
 	SetMetadata(ctx context.Context, metadata Metadata) error
 }
 
+// ObjectRefresher is an optional interface for Object
+type ObjectRefresher interface {
+	// Refresh rereads the object's metadata from the backend in place
+	//
+	// On error the object's metadata is unchanged. It should return
+	// fs.ErrorNotImplemented if it can't refresh the object.
+	Refresh(ctx context.Context) error
+}
+
+// Stater is an optional interface for Directory
+type Stater interface {
+	// Stat returns the DirEntry for the given leaf
+	//
+	// It should return fs.ErrorNotImplemented if it can't return a DirEntry
+	Stat(ctx context.Context, dir string, leaf string) (DirEntry, error)
+}
+
 // SetModTimer is an optional interface for Directory.
 //
 // Object implements this as part of its requires set of interfaces.
