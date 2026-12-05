@@ -752,14 +752,25 @@ func (d *Dir) DelVirtual(leaf string) {
 
 // read the directory and sets d.items
 func (d *Dir) _readDir() error {
+	_, err := d._readDirNode("")
+	return err
+}
+
+// _readDirNode reads the directory like _readDir and returns the items
+// matching leaf, as they stood when the listing was published, see _match.
+//
+// A caller that looks leaf up in d.items after _readDir returns can miss it,
+// as the directory cache may be forgotten in between. leaf "" matches nothing.
+func (d *Dir) _readDirNode(leaf string) (m leafMatch, err error) {
 	when := time.Now()
 
 	// Quick staleness check
 	d.mu.RLock()
 	age, stale := d._age(when)
 	if !stale {
+		m = d._match(leaf)
 		d.mu.RUnlock()
-		return nil
+		return m, nil
 	}
 	if age != 0 {
 		fs.Debugf(d.path, "Re-reading directory (%v old)", age)
@@ -780,7 +791,7 @@ func (d *Dir) _readDir() error {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
-		return err
+		return leafMatch{}, err
 	}
 
 	// Unicode normalization processing
@@ -833,6 +844,7 @@ func (d *Dir) _readDir() error {
 
 		// Double-check staleness to prevent duplicate work
 		if _, stale := d._age(when); !stale {
+			m = d._match(leaf)
 			return nil
 		}
 
@@ -873,11 +885,12 @@ func (d *Dir) _readDir() error {
 		d.read = when
 		d.resetStatRead(true)
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+		m = d._match(leaf)
 
 		return nil
 	}()
 	if err != nil {
-		return err
+		return leafMatch{}, err
 	}
 
 	invalidateChangedContent(contentInvalidators, contentInvalidations)
@@ -887,7 +900,7 @@ func (d *Dir) _readDir() error {
 		}
 	}
 
-	return nil
+	return m, nil
 }
 
 // _countRelist counts the re-list of an expired listing as a miss when the
@@ -1253,11 +1266,49 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 	return f, nil
 }
 
+// leafMatch holds the items of a directory that match a leaf name.
+type leafMatch struct {
+	exact Node // the item called leaf, or nil
+	alias Node // the item whose name only matches leaf once normalized, or nil
+	dup   bool // set if more than one item matches leaf once normalized
+}
+
+// _match returns the items in d.items that match leaf. Items are matched by
+// their own name first. Only if there is none are they matched by their
+// normalized name, if normalization is enabled. leaf "" matches nothing.
+//
+// It must be called with d.mu held.
+func (d *Dir) _match(leaf string) (m leafMatch) {
+	if leaf == "" {
+		return m
+	}
+	if m.exact = d.items[leaf]; m.exact != nil {
+		return m
+	}
+	ci := fs.GetConfig(d.vfs.ctx)
+	normUnicode := !ci.NoUnicodeNormalization
+	normCase := ci.IgnoreCaseSync || d.vfs.Opt.CaseInsensitive
+	if !normUnicode && !normCase {
+		return m
+	}
+	leafNormalized := operations.ToNormal(leaf, normUnicode, normCase) // this handles both case and unicode normalization
+	for itemName, node := range d.items {
+		if operations.ToNormal(itemName, normUnicode, normCase) == leafNormalized {
+			if m.alias != nil {
+				m.dup = true
+				break
+			}
+			m.alias = node
+		}
+	}
+	return m
+}
+
 // stat a single item in the directory via the stat-er interface
 //
 // returns false if not found.
 func (d *Dir) _stat(leaf string) bool {
-	ok, _ := d._statMiss(leaf)
+	_, ok, _ := d._statMiss(leaf)
 	return ok
 }
 
@@ -1265,20 +1316,25 @@ func (d *Dir) _stat(leaf string) bool {
 //
 // returns false if not found. missing is true only if the backend's Stat
 // proved that leaf does not exist, see fs.IsDefiniteMiss.
-func (d *Dir) _statMiss(leaf string) (found, missing bool) {
+//
+// m holds the items matching leaf as they stood in d.items when the stat was
+// accepted, see _match. A caller that looks leaf up after this returns can
+// miss it, as the directory cache may be forgotten in between.
+func (d *Dir) _statMiss(leaf string) (m leafMatch, found, missing bool) {
 	when := time.Now()
 
 	// Quick staleness check
 	d.mu.RLock()
 	if _, stale := d._age(when); !stale {
+		m = d._match(leaf)
 		d.mu.RUnlock()
-		return true, false
+		return m, true, false
 	}
 
 	stater, ok := d.f.(fs.Stater)
 	if !ok {
 		d.mu.RUnlock()
-		return false, false
+		return leafMatch{}, false, false
 	}
 
 	// Stat of an empty, "." or ".." leaf, or one with a "/", can return the
@@ -1286,7 +1342,7 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 	// such a name to the listing.
 	if sanitize.Leaf(leaf) != nil {
 		d.mu.RUnlock()
-		return false, false
+		return leafMatch{}, false, false
 	}
 
 	// Use statRead to cache the stat time and avoid doing it again
@@ -1298,8 +1354,9 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 		// present; if the item is gone, the timestamp is stale positive state
 		// and we must re-stat rather than report a false miss.
 		if _, present := d.items[leaf]; !stale && present {
+			m = d._match(leaf)
 			d.mu.RUnlock()
-			return true, false
+			return m, true, false
 		}
 	}
 
@@ -1314,14 +1371,14 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 	if err != nil {
 		switch {
 		case errors.Is(err, ENOENT) || errors.Is(err, os.ErrNotExist):
-			return false, fs.IsDefiniteMiss(err)
+			return leafMatch{}, false, fs.IsDefiniteMiss(err)
 		case errors.Is(err, fs.ErrorObjectNotFound):
-			return false, fs.IsDefiniteMiss(err)
+			return leafMatch{}, false, fs.IsDefiniteMiss(err)
 		case errors.Is(err, fs.ErrorNotImplemented):
-			return false, fs.IsDefiniteMiss(err)
+			return leafMatch{}, false, fs.IsDefiniteMiss(err)
 		default:
 			fs.Errorf(dirPath, "stat error: %q: %v", leaf, err)
-			return false, fs.IsDefiniteMiss(err)
+			return leafMatch{}, false, fs.IsDefiniteMiss(err)
 		}
 	}
 
@@ -1329,25 +1386,25 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 	excluded, err := fi.DirContainsExcludeFile(vfsCtx, d.f, dirPath)
 	if err != nil {
 		fs.Errorf(dirPath, "stat filter error: %q: %v", leaf, err)
-		return false, false
+		return leafMatch{}, false, false
 	}
 	if excluded {
-		return false, false
+		return leafMatch{}, false, false
 	}
 
 	switch item := entry.(type) {
 	case fs.Object:
 		if !fi.IncludeObject(vfsCtx, item) {
-			return false, false
+			return leafMatch{}, false, false
 		}
 	case fs.Directory:
 		include, err := fi.IncludeDirectory(vfsCtx, d.f)(item.Remote())
 		if err != nil {
 			fs.Errorf(dirPath, "stat filter error: %q: %v", leaf, err)
-			return false, false
+			return leafMatch{}, false, false
 		}
 		if !include {
-			return false, false
+			return leafMatch{}, false, false
 		}
 	}
 
@@ -1364,6 +1421,7 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 
 		// Double-check staleness to prevent duplicate work
 		if _, stale := d._age(when); !stale {
+			m = d._match(leaf)
 			return true
 		}
 
@@ -1379,6 +1437,7 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 				age := when.Sub(statTime)
 				stale := age > time.Duration(vfsOptDirCacheTime)
 				if _, present := d.items[name]; !stale && present {
+					m = d._match(leaf)
 					return true
 				}
 			}
@@ -1402,14 +1461,15 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 			}
 			d.statRead[key] = when
 		}
+		m = d._match(leaf)
 		return true
 	}()
 	if !ok {
-		return false, false
+		return leafMatch{}, false, false
 	}
 
 	invalidateChangedContent(contentInvalidators, contentInvalidations)
-	return true, false
+	return m, true, false
 }
 
 // stat a single item in the directory
@@ -1422,7 +1482,8 @@ func (d *Dir) stat(leaf string) (Node, error) {
 	normUnicode := !ci.NoUnicodeNormalization
 	normCase := ci.IgnoreCaseSync || d.vfs.Opt.CaseInsensitive
 
-	ok, missing := d._statMiss(leaf)
+	m, ok, missing := d._statMiss(leaf)
+	refreshed := ok
 
 	if !ok {
 		// A definite not-found from Stat means the listing could only find
@@ -1443,16 +1504,25 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		}
 		if !skipList {
 			// Fallback to full directory read
-			err := d._readDir()
+			var err error
+			m, err = d._readDirNode(leaf)
 			if err != nil {
 				return nil, err
 			}
+			refreshed = true
 		}
 	}
 
-	d.mu.Lock()
-	item, ok := d.items[leaf]
-	d.mu.Unlock()
+	// The refreshes above return the items they accepted. Looking them up
+	// here again could miss them, as the directory cache may be forgotten
+	// between the refresh and this lookup.
+	if !refreshed {
+		d.mu.Lock()
+		m = d._match(leaf)
+		d.mu.Unlock()
+	}
+	item := m.exact
+	ok = item != nil
 
 	// Look for a metadata file
 	if !ok {
@@ -1467,22 +1537,14 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		}
 	}
 
-	if !ok && (normUnicode || normCase) {
-		leafNormalized := operations.ToNormal(leaf, normUnicode, normCase) // this handles both case and unicode normalization
-		d.mu.Lock()
-		for itemName, node := range d.items {
-			if operations.ToNormal(itemName, normUnicode, normCase) == leafNormalized {
-				if ok {
-					// duplicate normalized match is an error
-					d.mu.Unlock()
-					return nil, fmt.Errorf("duplicate filename %q detected with case/unicode normalization settings", leaf)
-				}
-				// found a normalized match
-				ok = true
-				item = node
-			}
-		}
-		d.mu.Unlock()
+	if !ok && m.dup {
+		// duplicate normalized match is an error
+		return nil, fmt.Errorf("duplicate filename %q detected with case/unicode normalization settings", leaf)
+	}
+	if !ok && m.alias != nil {
+		// found a normalized match
+		ok = true
+		item = m.alias
 	}
 
 	if !ok {

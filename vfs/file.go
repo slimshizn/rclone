@@ -254,6 +254,8 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
+	oldLeaf := f.leaf
+	oldDPath := f.dPath
 	f.mu.RUnlock()
 
 	if features := d.Fs().Features(); features.Move == nil && features.Copy == nil {
@@ -349,7 +351,15 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		return nil
 	}
 
-	return renameCall(ctx)
+	err := renameCall(ctx)
+	if err != nil {
+		f.mu.Lock()
+		f.d = d
+		f.dPath = oldDPath
+		f.leaf = oldLeaf
+		f.mu.Unlock()
+	}
+	return err
 }
 
 // addWriter adds a write handle to the file
@@ -1054,14 +1064,34 @@ func (f *File) Truncate(size int64) (err error) {
 		}
 	}
 
-	// if o is nil it isn't valid yet
-	o, err := f.waitForValidObject()
-	if err != nil {
-		return err
+	// Find the current size of the file.
+	//
+	// If the file has a dirty entry in the cache then use the size
+	// from that as it may not have been uploaded yet. Otherwise if
+	// o is nil it isn't valid yet so wait for it.
+	var currentSize int64
+	sizeOK := false
+	f.mu.RLock()
+	cache := f.d.vfs.cache
+	f.mu.RUnlock()
+	if cache != nil {
+		if item := cache.DirtyItem(f.CachePath()); item != nil {
+			var err error
+			currentSize, err = item.GetSize()
+			sizeOK = err == nil
+		}
+	}
+	if !sizeOK {
+		// if o is nil it isn't valid yet
+		o, err := f.waitForValidObject()
+		if err != nil {
+			return err
+		}
+		currentSize = o.Size()
 	}
 
 	// If no writers, and size is already correct then all done
-	if o.Size() == size {
+	if currentSize == size {
 		return nil
 	}
 
