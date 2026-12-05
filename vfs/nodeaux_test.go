@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"fmt"
+	"math/rand"
 	"sync"
 	"testing"
 
@@ -109,4 +110,178 @@ func TestAuxConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// TestAuxModel applies random operations to an aux and to a map and checks
+// that every owner reads the same value from both, whatever the number of
+// owners attached.
+func TestAuxModel(t *testing.T) {
+	owners := make([]any, 5)
+	for i := range owners {
+		owners[i] = new(int)
+	}
+	owners = append(owners, sysOwner{})
+	rng := rand.New(rand.NewSource(1))
+	for round := range 200 {
+		var a aux
+		model := map[any]any{}
+		for step := range 40 {
+			owner := owners[rng.Intn(len(owners))]
+			var value any
+			if rng.Intn(4) != 0 {
+				value = fmt.Sprintf("%d-%d", round, step)
+			}
+			switch rng.Intn(2) {
+			case 0:
+				a.SetAux(owner, value)
+				if value == nil {
+					delete(model, owner)
+				} else {
+					model[owner] = value
+				}
+			case 1:
+				actual, loaded := a.LoadOrStoreAux(owner, value)
+				existing, ok := model[owner]
+				switch {
+				case ok:
+					assert.True(t, loaded)
+					assert.Equal(t, existing, actual)
+				case value == nil:
+					assert.False(t, loaded)
+					assert.Nil(t, actual)
+				default:
+					assert.False(t, loaded)
+					assert.Equal(t, value, actual)
+					model[owner] = value
+				}
+			}
+			for _, o := range owners {
+				assert.Equal(t, model[o], a.Aux(o), "round %d step %d", round, step)
+			}
+			assert.Equal(t, model[sysOwner{}], a.Sys())
+			if len(model) == 0 {
+				assert.Nil(t, a.entries.Load(), "an empty aux holds no entry")
+			}
+		}
+	}
+}
+
+// TestAuxConcurrentOwners has owners attach, read, replace and remove their
+// values while other owners do the same. Every owner must always read back
+// its own value and never another owner's.
+func TestAuxConcurrentOwners(t *testing.T) {
+	const (
+		owners     = 8
+		iterations = 500
+	)
+	var (
+		a  aux
+		wg sync.WaitGroup
+	)
+	for i := range owners {
+		wg.Go(func() {
+			owner := new(int)
+			for j := range iterations {
+				value := fmt.Sprintf("%d-%d", i, j)
+				actual, loaded := a.LoadOrStoreAux(owner, value)
+				if loaded {
+					// Only this goroutine uses owner, so a loaded value is its own last one
+					assert.Equal(t, fmt.Sprintf("%d-%d", i, j-1), actual)
+					a.SetAux(owner, value)
+				} else {
+					assert.Equal(t, value, actual)
+				}
+				assert.Equal(t, value, a.Aux(owner))
+				if j%3 == 0 {
+					// Removed, so the next iteration stores afresh
+					a.SetAux(owner, nil)
+					assert.Nil(t, a.Aux(owner))
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// TestAuxReadersSeeWholeEntries has readers run while one owner stores
+// values and another owner flips between one and two owners, so a reader
+// sees entries published both as a single owner and as several.
+func TestAuxReadersSeeWholeEntries(t *testing.T) {
+	var (
+		a     aux
+		wg    sync.WaitGroup
+		stop  = make(chan struct{})
+		fixed = new(int)
+		other = new(int)
+	)
+	a.SetAux(fixed, "fixed")
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				assert.Equal(t, "fixed", a.Aux(fixed))
+				if v := a.Aux(other); v != nil {
+					assert.Equal(t, "other", v)
+				}
+			}
+		})
+	}
+	for range 2000 {
+		a.SetAux(other, "other")
+		a.SetAux(other, nil)
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestAuxLoadOrStoreAllocs(t *testing.T) {
+	owner, value := new(int), new(int)
+	// Nodes are held for as long as a walk holds them, so count only what
+	// attaching an owner allocates, not the node.
+	const runs = 100
+	nodes := make([]aux, runs+1) // AllocsPerRun makes one extra warm-up call
+	next := 0
+	allocs := testing.AllocsPerRun(runs, func() {
+		nodes[next].LoadOrStoreAux(owner, value)
+		next++
+	})
+	assert.Equal(t, float64(1), allocs, "one owner is one object")
+}
+
+var auxSink any
+
+func BenchmarkAuxLoadOrStoreOneOwner(b *testing.B) {
+	owner, value := new(int), new(int)
+	b.ReportAllocs()
+	for b.Loop() {
+		var a aux
+		auxSink, _ = a.LoadOrStoreAux(owner, value)
+	}
+}
+
+func BenchmarkAuxLoadOrStoreNodes(b *testing.B) {
+	// Nodes live on the heap for as long as the walk holds them, so keep
+	// every one reachable to measure bytes per node held.
+	owner, value := new(int), new(int)
+	nodes := make([]aux, b.N)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range nodes {
+		nodes[i].LoadOrStoreAux(owner, value)
+	}
+	auxSink = nodes
+}
+
+func BenchmarkAuxLookup(b *testing.B) {
+	owner, value := new(int), new(int)
+	var a aux
+	a.LoadOrStoreAux(owner, value)
+	b.ReportAllocs()
+	for b.Loop() {
+		auxSink = a.Aux(owner)
+	}
 }

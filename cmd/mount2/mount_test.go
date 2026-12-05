@@ -21,6 +21,8 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/vfs"
@@ -307,9 +309,19 @@ func newMount2NodeFixture(t *testing.T, names ...string) *mount2NodeFixture {
 // already hold the objects called names.
 func newMount2NodeFixtureFs(t *testing.T, base fs.Fs, names ...string) *mount2NodeFixture {
 	t.Helper()
+	return newMount2NodeFixtureOpt(t, base, nil, names...)
+}
+
+// newMount2NodeFixtureOpt is newMount2NodeFixtureFs with adjust, if not
+// nil, run on the VFS options first.
+func newMount2NodeFixtureOpt(t *testing.T, base fs.Fs, adjust func(*vfscommon.Options), names ...string) *mount2NodeFixture {
+	t.Helper()
 	ctx := context.Background()
 
 	vfsOpt := vfscommon.Opt
+	if adjust != nil {
+		adjust(&vfsOpt)
+	}
 	VFS := vfs.New(ctx, base, &vfsOpt)
 	t.Cleanup(VFS.Shutdown)
 
@@ -1245,6 +1257,52 @@ func TestNodeOpenReadOnlyNotifiesAttributes(t *testing.T) {
 				assert.Equal(t, int64(-1), call.off)
 				assert.Equal(t, int64(0), call.length)
 			}
+		})
+	}
+}
+
+// TestNodeOpenNoFlush checks that Open asks the kernel to skip FLUSH for
+// a read-only handle on a read-only mount whose Flush does nothing, and
+// only for that.
+func TestNodeOpenNoFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		flags      int
+		readOnly   bool // the mount is read-only
+		noChecksum bool
+		hashes     hash.Set
+		cacheMode  vfscommon.CacheMode
+		want       bool
+	}{
+		{name: "read only mount, read only open without checksums", flags: os.O_RDONLY, readOnly: true, noChecksum: true, want: true},
+		{name: "writable mount, read only open without checksums", flags: os.O_RDONLY, noChecksum: true, want: false},
+		{name: "read only mount, read only open with checksums", flags: os.O_RDONLY, readOnly: true, hashes: hash.Set(hash.MD5), want: false},
+		{name: "writable mount, write only", flags: os.O_WRONLY, noChecksum: true, want: false},
+		{name: "writable mount, read write", flags: os.O_RDWR, noChecksum: true, want: false},
+		{name: "read only mount, read only open with a full cache", flags: os.O_RDONLY, readOnly: true, noChecksum: true, cacheMode: vfscommon.CacheModeFull, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			oldCacheDir := config.GetCacheDir()
+			require.NoError(t, config.SetCacheDir(t.TempDir()))
+			t.Cleanup(func() { require.NoError(t, config.SetCacheDir(oldCacheDir)) })
+			baseFs, err := mockfs.NewFs(ctx, "mockfs", "root", nil)
+			require.NoError(t, err)
+			base := baseFs.(*mockfs.Fs)
+			base.SetHashes(tc.hashes)
+			base.AddObject(mockobject.New("file1").WithContent([]byte("file1 contents"), mockobject.SeekModeRegular))
+			fixture := newMount2NodeFixtureOpt(t, base, func(opt *vfscommon.Options) {
+				opt.ReadOnly = tc.readOnly
+				opt.NoChecksum = tc.noChecksum
+				opt.CacheMode = tc.cacheMode
+			}, "file1")
+
+			fh, flags, errno := fixture.node["file1"].Open(fixture.ctx, uint32(tc.flags))
+			require.Equal(t, syscall.Errno(0), errno)
+			if releaser, ok := fh.(fusefs.FileReleaser); ok {
+				defer func() { _ = releaser.Release(fixture.ctx) }()
+			}
+			assert.Equal(t, tc.want, flags&fuse.FOPEN_NOFLUSH != 0, "FOPEN_NOFLUSH in flags %#x for handle %T", flags, fh.(*FileHandle).h)
 		})
 	}
 }

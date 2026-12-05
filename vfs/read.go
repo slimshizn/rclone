@@ -448,6 +448,14 @@ func (fh *ReadFileHandle) Close() error {
 	return fh.close()
 }
 
+// FlushIsNoop returns true if Flush has no effect. Flush only checks the
+// hash of the data read, and a handle without a hash never gets one.
+func (fh *ReadFileHandle) FlushIsNoop() bool {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	return fh.hash == nil
+}
+
 // Flush is called each time the file or directory is closed.
 // Because there can be multiple file descriptors referring to a
 // single opened file, Flush can be called multiple times.

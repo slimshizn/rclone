@@ -6,7 +6,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -24,8 +23,7 @@ func TestEntryIdentity(t *testing.T) {
 		t.Helper()
 		info, err := os.Lstat(filepath.Join(dir, remote))
 		require.NoError(t, err)
-		st := info.Sys().(*syscall.Stat_t)
-		return localIdentity(uint64(st.Dev), uint64(st.Ino)) // nolint: unconvert
+		return readIdentity(info)
 	}
 	identity := func(entry fs.DirEntry) uint64 {
 		t.Helper()

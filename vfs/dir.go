@@ -1087,6 +1087,9 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 				contentInvalidations = append(contentInvalidations, contentInvalidation)
 			}
 		} else {
+			// entryName is a tail of the object's remote, so copy it:
+			// the file and d.items would otherwise keep that remote alive.
+			entryName = strings.Clone(entryName)
 			node = newFile(d, d.path, obj, entryName)
 		}
 
@@ -1124,10 +1127,12 @@ func (d *Dir) _processEntry(entry fs.DirEntry, mv manageVirtuals, dirTree dirtre
 		return nil, nil, fmt.Errorf("unknown type: %T", item)
 	}
 
+	// A node already in d.items keeps its key: storing entryName again
+	// would replace that key with a tail of this listing's remote.
 	if node != oldNode {
 		d._bumpGeneration()
+		d.items[entryName] = node
 	}
-	d.items[entryName] = node
 	return victims, contentInvalidations, nil
 }
 
@@ -1276,6 +1281,14 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 		return false, false
 	}
 
+	// Stat of an empty, "." or ".." leaf, or one with a "/", can return the
+	// directory itself or its parent, which would be cached as a child. Leave
+	// such a name to the listing.
+	if sanitize.Leaf(leaf) != nil {
+		d.mu.RUnlock()
+		return false, false
+	}
+
 	// Use statRead to cache the stat time and avoid doing it again
 	statTime, cached := d.statRead[leaf]
 	if cached {
@@ -1376,9 +1389,18 @@ func (d *Dir) _statMiss(leaf string) (found, missing bool) {
 			return false
 		}
 
-		// Update the stat time only if the entry has been added
-		if _, ok := d.items[entryName]; ok {
-			d.statRead[entryName] = when
+		// Update the stat time only if the entry has been added. Key it by
+		// the file's own name where that is entryName, as entryName is a
+		// tail of the remote.
+		if node, ok := d.items[entryName]; ok {
+			var key string
+			if file, isFile := node.(*File); isFile {
+				key = file.Name()
+			}
+			if key != entryName {
+				key = strings.Clone(entryName)
+			}
+			d.statRead[key] = when
 		}
 		return true
 	}()

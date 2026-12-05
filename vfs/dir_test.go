@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1958,4 +1959,159 @@ func TestListingSumEntryType(t *testing.T) {
 	asFile := listingSum(map[string]Node{"name": &File{}})
 	asDir := listingSum(map[string]Node{"name": &Dir{}})
 	assert.NotEqual(t, asFile, asDir)
+}
+
+// stringWithin reports whether the bytes of s lie inside the bytes of outer.
+func stringWithin(s, outer string) bool {
+	sp := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	op := uintptr(unsafe.Pointer(unsafe.StringData(outer)))
+	return len(s) > 0 && sp >= op && sp+uintptr(len(s)) <= op+uintptr(len(outer))
+}
+
+// TestDirListingNamesDoNotPinRemote checks that the name of a listed
+// file, its key in the directory and the name readdir returns are one
+// string, and that none of them is a tail of the listing's remote. A
+// tail would keep the whole remote alive after the listing is replaced.
+func TestDirListingNamesDoNotPinRemote(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+	require.NoError(t, dir.readDir())
+
+	list := func(remote string) {
+		t.Helper()
+		dir.mu.Lock()
+		defer dir.mu.Unlock()
+		_, _, err := dir._readDirFromEntries(fs.DirEntries{mockobject.New(remote)}, nil, time.Now(), false, false)
+		require.NoError(t, err)
+	}
+	// readdir returns the name readdir publishes for the listed file and the file.
+	readdir := func() (leaf string, file *File) {
+		t.Helper()
+		_, _, err := MapReadDirGeneration(dir, func(l string, node Node) (struct{}, error) {
+			if l == "listed" {
+				leaf, file = l, node.(*File)
+			}
+			return struct{}{}, nil
+		}, 0)
+		require.NoError(t, err)
+		require.NotNil(t, file, "listed file missing from readdir")
+		return leaf, file
+	}
+
+	// The remotes are built at run time so that each owns its bytes.
+	remote1 := strings.Join([]string{dir.Path(), "listed"}, "/")
+	list(remote1)
+	leaf1, file1 := readdir()
+	assert.Equal(t, "listed", leaf1)
+	assert.Equal(t, "listed", file1.Name())
+	assert.True(t, unsafe.StringData(file1.Name()) == unsafe.StringData(leaf1), "the file name and the readdir name are separate strings")
+	assert.False(t, stringWithin(file1.Name(), remote1), "the file name points into the listing's remote")
+	assert.False(t, stringWithin(leaf1, remote1), "the readdir name points into the listing's remote")
+
+	// A re-list reuses the file and keeps the published name.
+	remote2 := strings.Join([]string{dir.Path(), "listed"}, "/")
+	list(remote2)
+	leaf2, file2 := readdir()
+	assert.Same(t, file1, file2, "the re-list did not reuse the file")
+	assert.True(t, unsafe.StringData(leaf1) == unsafe.StringData(leaf2), "the re-list replaced the readdir name")
+	assert.False(t, stringWithin(leaf2, remote2), "the readdir name points into the re-list's remote")
+}
+
+// remoteStater is a Stater whose Stat of leaf returns a mock object with
+// the remote set in the field, and passes every other leaf to the Fs.
+type remoteStater struct {
+	fs.Fs
+	leaf   string
+	remote string
+}
+
+func (s *remoteStater) Stat(ctx context.Context, dir, leaf string) (fs.DirEntry, error) {
+	if leaf == s.leaf {
+		return mockobject.New(s.remote), nil
+	}
+	return s.Fs.(fs.Stater).Stat(ctx, dir, leaf)
+}
+
+// TestDirStatNamesDoNotPinRemote checks that the key of the stat time
+// of a stat-ed file is the file's own name, and not a tail of the remote
+// the stat returned.
+func TestDirStatNamesDoNotPinRemote(t *testing.T) {
+	r := fstest.NewRun(t)
+	if _, ok := r.Fremote.(fs.Stater); !ok {
+		t.Skip("backend does not implement fs.Stater")
+	}
+	r.WriteObject(context.Background(), "dir/file1", "file1 contents", t1)
+	stater := &remoteStater{Fs: r.Fremote, leaf: "listed"}
+	v := New(context.Background(), stater, nil)
+	t.Cleanup(func() { cleanupVFS(t, v) })
+	node, err := v.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+
+	// stat stats the file with a remote built at run time, and returns
+	// the stat time's key and the file.
+	stat := func() (remote, key string, file *File) {
+		t.Helper()
+		remote = strings.Join([]string{dir.Path(), "listed"}, "/")
+		stater.remote = remote
+		require.True(t, dir._stat("listed"))
+		dir.mu.Lock()
+		defer dir.mu.Unlock()
+		require.Len(t, dir.statRead, 1)
+		for key = range dir.statRead {
+			dir.statRead[key] = time.Time{} // make the next stat reach the Stater again
+		}
+		file = dir.items["listed"].(*File)
+		return remote, key, file
+	}
+
+	remote1, key1, file1 := stat()
+	assert.Equal(t, "listed", key1)
+	assert.True(t, unsafe.StringData(key1) == unsafe.StringData(file1.Name()), "the stat time key and the file name are separate strings")
+	assert.False(t, stringWithin(key1, remote1), "the stat time key points into the stat's remote")
+
+	remote2, key2, file2 := stat()
+	assert.Same(t, file1, file2, "the second stat did not reuse the file")
+	assert.True(t, unsafe.StringData(key1) == unsafe.StringData(key2), "the second stat replaced the stat time key")
+	assert.False(t, stringWithin(key2, remote2), "the stat time key points into the second stat's remote")
+}
+
+// TestDirRenameKeepsPublishedName checks that after a rename the name
+// readdir publishes is the new name the caller gave, shared with the
+// file, and that a later listing of the file does not replace it with a
+// tail of its remote.
+func TestDirRenameKeepsPublishedName(t *testing.T) {
+	r, _, dir, _ := dirCreate(t)
+	skipIfNoRename(t, r)
+	require.NoError(t, dir.readDir())
+
+	// Built at run time so that it owns its bytes.
+	newName := strings.Join([]string{"re", "named"}, "")
+	require.NoError(t, dir.Rename("file1", newName, dir))
+
+	readdir := func() (leaf string, file *File) {
+		t.Helper()
+		_, _, err := MapReadDirGeneration(dir, func(l string, node Node) (struct{}, error) {
+			if l == newName {
+				leaf, file = l, node.(*File)
+			}
+			return struct{}{}, nil
+		}, 0)
+		require.NoError(t, err)
+		require.NotNil(t, file, "renamed file missing from readdir")
+		return leaf, file
+	}
+	leaf1, file1 := readdir()
+	assert.Equal(t, newName, file1.Name())
+	assert.True(t, unsafe.StringData(leaf1) == unsafe.StringData(file1.Name()), "after the rename the file name and the readdir name are separate strings")
+
+	// A listing that holds the renamed file reuses it and keeps the name.
+	remote := strings.Join([]string{dir.Path(), newName}, "/")
+	dir.mu.Lock()
+	_, _, err := dir._readDirFromEntries(fs.DirEntries{mockobject.New(remote)}, nil, time.Now(), false, false)
+	dir.mu.Unlock()
+	require.NoError(t, err)
+	leaf2, file2 := readdir()
+	assert.Same(t, file1, file2, "the listing did not reuse the renamed file")
+	assert.True(t, unsafe.StringData(leaf1) == unsafe.StringData(leaf2), "the listing replaced the readdir name")
+	assert.False(t, stringWithin(leaf2, remote), "the readdir name points into the listing's remote")
 }

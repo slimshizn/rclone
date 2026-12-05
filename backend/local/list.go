@@ -420,6 +420,12 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			localPath := listingLocalPrefix + name
 			mode := fi.Mode()
 			newRemote := entry.Remote()
+			// Share localPath's bytes when it ends with the remote, as it
+			// does unless encoding or normalisation changed the name or the
+			// path separators differ.
+			if strings.HasSuffix(localPath, newRemote) {
+				newRemote = localPath[len(localPath)-len(newRemote):]
+			}
 			symlinkFlag := linkModeFlag()
 			if f.opt.FollowSymlinks && (mode&symlinkFlag) != 0 {
 				fi, err = f.getStatScheduler().SubmitOne(ctx, localPath, false)

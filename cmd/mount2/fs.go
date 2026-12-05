@@ -244,6 +244,14 @@ func translateError(err error) syscall.Errno {
 	case vfs.ELOOP:
 		return syscall.ELOOP
 	}
+	// Pass on the errnos a client acts on, as a backend or the OS reports them
+	if errno, ok := uErr.(syscall.Errno); ok {
+		switch errno {
+		case syscall.ENOSPC, syscall.EDQUOT, syscall.EACCES, syscall.EXDEV,
+			syscall.ENAMETOOLONG, syscall.ENOTDIR, syscall.EISDIR, syscall.EROFS:
+			return errno
+		}
+	}
 	fs.Errorf(nil, "IO error: %v", err)
 	return syscall.EIO
 }

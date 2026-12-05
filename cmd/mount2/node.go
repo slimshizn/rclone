@@ -288,6 +288,13 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fh fusefs.FileHandle, fu
 	if n.fsys.opt.DirectIO {
 		fuseFlags |= fuse.FOPEN_DIRECT_IO
 	}
+	// Skip the FLUSH on close(2) if a read handle's Flush does nothing. It
+	// is only skipped on a read-only mount: elsewhere another process can
+	// write the file through a shared mapping, and the kernel's close-time
+	// writeback and error check for that run in FLUSH.
+	if readHandle, ok := handle.(*vfs.ReadFileHandle); ok && n.fsys.VFS.Opt.ReadOnly && int(flags)&syscall.O_ACCMODE == syscall.O_RDONLY && readHandle.FlushIsNoop() {
+		fuseFlags |= fuse.FOPEN_NOFLUSH
+	}
 	return newFileHandle(handle, n.fsys), fuseFlags, 0
 }
 
@@ -529,6 +536,12 @@ var _ = (fusefs.NodeRmdirer)((*Node)(nil))
 // OK. Default is to return EROFS.
 func (n *Node) Rename(ctx context.Context, oldName string, newParent fusefs.InodeEmbedder, newName string, flags uint32) (errno syscall.Errno) {
 	defer log.Trace(n, "oldName=%q, newParent=%v, newName=%q", oldName, newParent, newName)("errno=%v", &errno)
+	// The VFS rename always replaces the destination and cannot do it
+	// atomically, so RENAME_NOREPLACE, RENAME_EXCHANGE and RENAME_WHITEOUT
+	// are refused as by a filesystem without rename2.
+	if flags != 0 {
+		return syscall.EINVAL
+	}
 	vfsDir, errno := n.lookupDir("")
 	if errno != 0 {
 		return errno

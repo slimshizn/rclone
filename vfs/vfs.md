@@ -541,7 +541,11 @@ root write through it and change the owner and mode of its target.
 The VFS makes the inode number of each file and directory from its
 path and, where the backend reports one, the identity of the
 underlying file or directory. For example the local backend reports
-the device and inode number, the S3 backend reports a hash of the
+the device and inode number (on Linux, files on Ceph, FUSE, NFS, CIFS
+and ZFS mounts report a hash of the mount's source text with the inode
+number instead, so their numbers survive remounts and reboots while the
+source text and the inode numbers of the mounted file system are
+unchanged), the S3 backend reports a hash of the
 ETag, the crypt backend passes on the identity of the entry it wraps
 and the union backend passes on the identity of a file found on only
 one upstream.
@@ -569,3 +573,12 @@ so a file which is replaced at the same path keeps its inode number.
 
 Changing this flag changes the inode numbers of files on backends
 which report an identity.
+
+On Linux, changing the source of a mount changes the inode numbers of
+the files on it. This includes the `{hash}` suffix which backend flags
+add to a default FUSE source name, and `--devname` on the mount being
+read pins it. If a file system is remounted on a new device while the
+rclone process reading it runs, or one source is read through two
+devices in one process, the device that rclone reads later is numbered
+from its device number, so its inode numbers change until that process
+restarts. The device that rclone reads first keeps the source's numbers.

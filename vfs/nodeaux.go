@@ -3,35 +3,81 @@ package vfs
 import "sync/atomic"
 
 // auxEntry associates an owner with a value attached to a node.
+//
+// An entry is immutable once published. A node with one owner points at that
+// owner's entry, so the common case is one 32 byte object per node. A node
+// with several owners points at an entry whose owner is auxMany and whose
+// value is the []auxEntry of those owners.
 type auxEntry struct {
 	owner, value any
 }
+
+// auxMany is the owner of the entry that holds the entries of several owners.
+type auxMany struct{}
 
 // aux holds auxiliary values attached to a node, keyed by owner.
 //
 // It is embedded in Dir and File to provide the Aux, LoadOrStoreAux,
 // SetAux, Sys and SetSys methods of the Node interface.
 //
-// Reads are lock free. Writes copy the entry list, which is assumed
-// to be very short.
+// Reads are lock free. Writes publish a new immutable entry, copying
+// the entry list when there are several owners, which is assumed to be
+// very short.
 type aux struct {
-	entries atomic.Pointer[[]auxEntry]
+	entries atomic.Pointer[auxEntry]
 }
 
 // sysOwner is the owner Sys and SetSys attach their value under.
 type sysOwner struct{}
 
-// Aux returns the value attached to the node for owner, or nil if
-// none is attached.
-func (a *aux) Aux(owner any) any {
-	if entries := a.entries.Load(); entries != nil {
-		for _, entry := range *entries {
-			if entry.owner == owner {
-				return entry.value
-			}
+// lookupAux returns the value e holds for owner, or nil if there is none.
+func lookupAux(e *auxEntry, owner any) any {
+	if e == nil {
+		return nil
+	}
+	if _, many := e.owner.(auxMany); !many {
+		if e.owner == owner {
+			return e.value
+		}
+		return nil
+	}
+	for _, entry := range e.value.([]auxEntry) {
+		if entry.owner == owner {
+			return entry.value
 		}
 	}
 	return nil
+}
+
+// listAux returns the entries e holds. The result must not be modified.
+func listAux(e *auxEntry) []auxEntry {
+	if e == nil {
+		return nil
+	}
+	if _, many := e.owner.(auxMany); many {
+		return e.value.([]auxEntry)
+	}
+	return []auxEntry{*e}
+}
+
+// publishAux returns the entry to publish for entries, or nil if entries is
+// empty. It keeps entries when there are several, so the caller must not
+// modify it afterwards.
+func publishAux(entries []auxEntry) *auxEntry {
+	switch len(entries) {
+	case 0:
+		return nil
+	case 1:
+		single := entries[0]
+		return &single
+	}
+	return &auxEntry{owner: auxMany{}, value: entries}
+}
+
+// Aux returns the value attached to the node for owner, or nil if
+// none is attached.
+func (a *aux) Aux(owner any) any {
+	return lookupAux(a.entries.Load(), owner)
 }
 
 // LoadOrStoreAux returns the existing value for owner if present.
@@ -40,21 +86,22 @@ func (a *aux) Aux(owner any) any {
 func (a *aux) LoadOrStoreAux(owner, value any) (actual any, loaded bool) {
 	for {
 		old := a.entries.Load()
-		var entries []auxEntry
-		if old != nil {
-			for _, entry := range *old {
-				if entry.owner == owner {
-					return entry.value, true
-				}
-			}
-			entries = make([]auxEntry, len(*old), len(*old)+1)
-			copy(entries, *old)
+		if existing := lookupAux(old, owner); existing != nil {
+			return existing, true
 		}
 		if value == nil {
 			return nil, false
 		}
-		entries = append(entries, auxEntry{owner: owner, value: value})
-		next := &entries
+		var next *auxEntry
+		if old == nil {
+			next = &auxEntry{owner: owner, value: value}
+		} else {
+			oldEntries := listAux(old)
+			entries := make([]auxEntry, len(oldEntries), len(oldEntries)+1)
+			copy(entries, oldEntries)
+			entries = append(entries, auxEntry{owner: owner, value: value})
+			next = publishAux(entries)
+		}
 		if a.entries.CompareAndSwap(old, next) {
 			return value, false
 		}
@@ -71,23 +118,17 @@ func (a *aux) LoadOrStoreAux(owner, value any) (actual any, loaded bool) {
 func (a *aux) SetAux(owner, value any) {
 	for {
 		old := a.entries.Load()
-		var entries []auxEntry
-		if old != nil {
-			entries = make([]auxEntry, 0, len(*old)+1)
-			for _, entry := range *old {
-				if entry.owner != owner {
-					entries = append(entries, entry)
-				}
+		oldEntries := listAux(old)
+		entries := make([]auxEntry, 0, len(oldEntries)+1)
+		for _, entry := range oldEntries {
+			if entry.owner != owner {
+				entries = append(entries, entry)
 			}
 		}
 		if value != nil {
 			entries = append(entries, auxEntry{owner: owner, value: value})
 		}
-		var next *[]auxEntry
-		if len(entries) != 0 {
-			next = &entries
-		}
-		if a.entries.CompareAndSwap(old, next) {
+		if a.entries.CompareAndSwap(old, publishAux(entries)) {
 			return
 		}
 	}

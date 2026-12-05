@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1024,4 +1026,75 @@ func TestLocalFs_StatDuringShutdown(t *testing.T) {
 	require.NoError(t, <-shutdownDone)
 	<-statDone
 	require.NoError(t, f.Shutdown(context.Background()))
+}
+
+// TestList_RemoteSharesLocalPath checks that a listed entry's remote is
+// the tail of its local path, one string instead of two, and still has
+// the value a separate string would.
+func TestList_RemoteSharesLocalPath(t *testing.T) {
+	f, root := newTestLocalFs(t)
+	writeTestFile(t, root, "top.txt")
+	writeTestFile(t, root, "subdir/foo.txt")
+	writeTestDir(t, root, "subdir/child")
+
+	tail := func(remote, path string) bool {
+		return len(remote) <= len(path) &&
+			unsafe.Pointer(unsafe.StringData(remote)) == unsafe.Add(unsafe.Pointer(unsafe.StringData(path)), len(path)-len(remote))
+	}
+	check := func(dir string, want map[string]string) {
+		t.Helper()
+		entries, err := f.List(context.Background(), dir)
+		require.NoError(t, err)
+		got := map[string]string{}
+		for _, entry := range entries {
+			var remote, path string
+			switch entry := entry.(type) {
+			case *Object:
+				remote, path = entry.remote, entry.path
+			case *Directory:
+				remote, path = entry.remote, entry.path
+			default:
+				t.Fatalf("unexpected entry type %T", entry)
+			}
+			got[remote] = path
+			assert.Truef(t, tail(remote, path), "remote %q is not the tail of path %q", remote, path)
+		}
+		assert.Equal(t, want, got)
+	}
+
+	check("", map[string]string{
+		"top.txt": filepath.Join(root, "top.txt"),
+		"subdir":  filepath.Join(root, "subdir"),
+	})
+	if runtime.GOOS != "windows" {
+		// Remotes use a slash and Windows paths use a backslash, so a
+		// nested path does not end with its remote.
+		check("subdir", map[string]string{
+			"subdir/foo.txt": filepath.Join(root, "subdir", "foo.txt"),
+			"subdir/child":   filepath.Join(root, "subdir", "child"),
+		})
+	}
+}
+
+// TestList_EncodedNameKeepsSeparateRemote checks that a name changed by
+// the encoding keeps the remote the encoding gives, not the local path's.
+func TestList_EncodedNameKeepsSeparateRemote(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fRaw, err := NewFs(ctx, "local", root, configmap.Simple{"encoding": "Colon"})
+	require.NoError(t, err)
+	f := fRaw.(*Fs)
+	t.Cleanup(func() { require.NoError(t, f.Shutdown(ctx)) })
+
+	const remoteName = "encoded:name.txt"
+	nativeName := f.opt.Enc.FromStandardName(remoteName)
+	require.NotEqual(t, nativeName, remoteName)
+	writeTestFile(t, root, nativeName)
+
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	obj := entries[0].(*Object)
+	assert.Equal(t, remoteName, obj.Remote())
+	assert.Equal(t, filepath.Join(root, nativeName), obj.path)
 }
